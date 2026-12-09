@@ -37,6 +37,7 @@ import {
   CONVERSATION_CURSOR_PATHS,
   CUSTOMER_CURSOR_PATHS,
   V3_CONVERSATIONS_SEARCH_URL,
+  escapeQueryTerm,
   V3_CONVERSATIONS_URL,
   planConversationRequest,
   planCustomerRequest,
@@ -183,6 +184,20 @@ async function fetchCustomerPage(
         ? encodeV3Cursor({ href: nextHref, skip: 0 })
         : undefined,
   };
+}
+
+/**
+ * Whether a customer page URL is filtered to this email: List Customers'
+ * `email` parameter, or the `email:"..."` clause `planCustomerRequest` writes
+ * into a Search Customers query. Emails compare case-insensitively, as v3
+ * matches them.
+ */
+function cursorIsForEmail(href: string, email: string): boolean {
+  const url = new URL(href);
+  const wanted = email.toLowerCase();
+  if (url.searchParams.get("email")?.toLowerCase() === wanted) return true;
+  const query = url.searchParams.get("query")?.toLowerCase() ?? "";
+  return query.includes(`email:"${escapeQueryTerm(wanted)}"`);
 }
 
 /**
@@ -865,6 +880,17 @@ export function registerTools(server: McpServer, api: HelpScoutAPI): void {
     SearchCustomersByEmailShape,
     async (input): Promise<CallToolResult> => {
       try {
+        // A cursor's page belongs to the lookup that issued it; resumed under
+        // another email, its customers would be reported as matching that one.
+        if (input.cursor) {
+          const { href } = parseV3Cursor(input.cursor, CUSTOMER_CURSOR_PATHS);
+          if (!cursorIsForEmail(href, input.email)) {
+            throw new HelpScoutApiError(
+              "INVALID_INPUT",
+              `This cursor is from a different lookup, not the search for ${input.email}. Drop the cursor to start this search over.`,
+            );
+          }
+        }
         const { customers, nextCursor } = await fetchCustomerPage(api, input);
 
         return textResult({

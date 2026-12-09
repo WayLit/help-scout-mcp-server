@@ -1017,7 +1017,9 @@ describe("customer tools on v3", () => {
 
   it("searchCustomersByEmail resumes a search cursor on the search endpoint even without the query", async () => {
     const { api, tools } = setupServer();
-    const next = "https://api.helpscout.net/v3/customers/search?query=background%3Avip&cursor=c2";
+    const next = `https://api.helpscout.net/v3/customers/search?query=${encodeURIComponent(
+      '(background:vip) AND email:"ada@example.com"',
+    )}&cursor=c2`;
     api.get.mockResolvedValueOnce(customerPage(next)).mockResolvedValueOnce(customerPage());
 
     const p1 = parseResult(
@@ -1031,6 +1033,33 @@ describe("customer tools on v3", () => {
       {},
     );
     expect(api.get).toHaveBeenLastCalledWith(next);
+  });
+
+  it("searchCustomersByEmail rejects a cursor from a lookup for another email", async () => {
+    const { api, tools } = setupServer();
+    const own = encodeV3Cursor({
+      href: "https://api.helpscout.net/v3/customers?email=ADA%40example.com&cursor=c2",
+      skip: 0,
+    });
+    const other = encodeV3Cursor({
+      href: "https://api.helpscout.net/v3/customers?email=bob%40example.com&cursor=c2",
+      skip: 0,
+    });
+    api.get.mockResolvedValue(customerPage());
+
+    const ok = await tools.searchCustomersByEmail.handler(
+      { email: "ada@example.com", cursor: own },
+      {},
+    );
+    expect(ok.isError).toBeFalsy();
+
+    const bad = await tools.searchCustomersByEmail.handler(
+      { email: "ada@example.com", cursor: other },
+      {},
+    );
+    expect(bad.isError).toBe(true);
+    expect((bad.content[0] as { text: string }).text).toMatch(/different lookup/);
+    expect(api.get).toHaveBeenCalledTimes(1);
   });
 
   it("rejects a customer cursor that points at a conversation endpoint", async () => {

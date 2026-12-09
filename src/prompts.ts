@@ -156,8 +156,9 @@ Combine results, dedupe by id, then triage with \`getConversationSummary\`.`);
   "order": "desc"
 }
 \`\`\`
-3. Summarize: total count, status breakdown, most recent.
-4. ${
+3. Help Scout returns no total count. While the response has a \`nextCursor\`, call \`searchConversations\` again with \`{ "cursor": "<nextCursor>", "limit": 100 }\` and add up the pages.
+4. Summarize: total count, status breakdown, most recent.
+5. ${
         includeThreadsBool
           ? "Use `getConversationSummary` per conversation, then `getThreads` for important ones."
           : "Use `getConversationSummary` on the most recent for a quick overview."
