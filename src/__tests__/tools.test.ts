@@ -991,22 +991,54 @@ describe("customer tools on v3", () => {
     _links: next ? { next: { href: next } } : {},
   });
 
-  it("listCustomers uses v3 List Customers and returns v3's next cursor", async () => {
+  it("listCustomers uses v3 List Customers and returns an opaque cursor to the next page", async () => {
     const { api, tools } = setupServer();
-    api.get.mockResolvedValue(
-      customerPage("https://api.helpscout.net/v3/customers?firstName=Ada&cursor=abc"),
-    );
+    const next = "https://api.helpscout.net/v3/customers?firstName=Ada&cursor=abc";
+    api.get.mockResolvedValueOnce(customerPage(next)).mockResolvedValueOnce(customerPage());
 
-    const payload = parseResult(
-      await tools.listCustomers.handler({ firstName: "Ada", cursor: "prev" }, {}),
-    ) as { nextCursor?: string; returnedCount: number };
-
+    const p1 = parseResult(await tools.listCustomers.handler({ firstName: "Ada" }, {})) as {
+      nextCursor?: string;
+      returnedCount: number;
+    };
     expect(api.get).toHaveBeenCalledWith(
       "https://api.helpscout.net/v3/customers",
-      expect.objectContaining({ firstName: "Ada", cursor: "prev" }),
+      expect.objectContaining({ firstName: "Ada" }),
     );
-    expect(payload.nextCursor).toBe("abc");
-    expect(payload.returnedCount).toBe(1);
+    expect(p1.returnedCount).toBe(1);
+    expect(p1.nextCursor).toBe(encodeV3Cursor({ href: next, skip: 0 }));
+
+    // The cursor carries its filters: resending it without them still pages the same list.
+    const p2 = parseResult(await tools.listCustomers.handler({ cursor: p1.nextCursor }, {})) as {
+      nextCursor?: string;
+    };
+    expect(api.get).toHaveBeenLastCalledWith(next);
+    expect(p2.nextCursor).toBeUndefined();
+  });
+
+  it("searchCustomersByEmail resumes a search cursor on the search endpoint even without the query", async () => {
+    const { api, tools } = setupServer();
+    const next = "https://api.helpscout.net/v3/customers/search?query=background%3Avip&cursor=c2";
+    api.get.mockResolvedValueOnce(customerPage(next)).mockResolvedValueOnce(customerPage());
+
+    const p1 = parseResult(
+      await tools.searchCustomersByEmail.handler(
+        { email: "ada@example.com", query: "background:vip" },
+        {},
+      ),
+    ) as { nextCursor: string };
+    await tools.searchCustomersByEmail.handler(
+      { email: "ada@example.com", cursor: p1.nextCursor },
+      {},
+    );
+    expect(api.get).toHaveBeenLastCalledWith(next);
+  });
+
+  it("rejects a customer cursor that points at a conversation endpoint", async () => {
+    const { api, tools } = setupServer();
+    const cursor = encodeV3Cursor({ href: "https://api.helpscout.net/v3/conversations", skip: 0 });
+    const result = await tools.listCustomers.handler({ cursor }, {});
+    expect(result.isError).toBe(true);
+    expect(api.get).not.toHaveBeenCalled();
   });
 
   it("listCustomers with a query uses v3 Search Customers", async () => {
@@ -1016,7 +1048,6 @@ describe("customer tools on v3", () => {
     await tools.listCustomers.handler({ query: "phone:5551234", lastName: "Byron" }, {});
     expect(api.get).toHaveBeenCalledWith("https://api.helpscout.net/v3/customers/search", {
       query: '(phone:5551234) AND lastName:"Byron"',
-      cursor: undefined,
     });
   });
 
@@ -1056,7 +1087,6 @@ describe("customer tools on v3", () => {
     );
     expect(api.get).toHaveBeenCalledWith("https://api.helpscout.net/v3/customers/search", {
       query: '(background:vip) AND email:"ada@example.com"',
-      cursor: undefined,
     });
   });
 

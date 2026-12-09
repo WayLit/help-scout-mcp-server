@@ -15,7 +15,6 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 
 import {
-  HELPSCOUT_API_V3_BASE,
   HelpScoutAPI,
   HelpScoutApiError,
   PaginatedResponse,
@@ -36,12 +35,19 @@ import {
 } from "./redaction";
 import {
   CONVERSATION_CURSOR_PATHS,
+  CUSTOMER_CURSOR_PATHS,
   V3_CONVERSATIONS_SEARCH_URL,
   V3_CONVERSATIONS_URL,
   planConversationRequest,
   planCustomerRequest,
 } from "./conversation-query";
-import { collectV3Pages, encodeV3Cursor, parseV3Cursor, type V3Position } from "./v3-paging";
+import {
+  type V3Position,
+  collectV3Pages,
+  encodeV3Cursor,
+  isAllowedV3Href,
+  parseV3Cursor,
+} from "./v3-paging";
 import {
   AssignConversationShape,
   Conversation,
@@ -148,19 +154,35 @@ function formatInboxScope(inboxId?: string): string {
 }
 
 /**
- * The v3 `cursor` of a customer page's next link, which the caller resends
- * with the same filters. Customer cursors stay v3's own (unlike conversation
- * cursors) because customer pages need no `limit` offset: a call returns one
- * upstream page.
+ * Fetch one page of customers: the page a cursor points at, or the first page
+ * of the request the filters plan. A call returns one upstream page, so the
+ * cursor is the next page's URL alone (skip 0). It carries the endpoint and
+ * filters it was issued for, so a caller resending different filters with it
+ * can't send a Search cursor to List.
  */
-function nextCustomerCursor(response: V3PageResponse<Customer>): string | undefined {
-  const nextHref = response._links?.next?.href;
-  if (!nextHref) return undefined;
-  try {
-    return new URL(nextHref, HELPSCOUT_API_V3_BASE).searchParams.get("cursor") ?? undefined;
-  } catch {
-    return undefined;
+async function fetchCustomerPage(
+  api: HelpScoutAPI,
+  input: Parameters<typeof planCustomerRequest>[0] & { cursor?: string },
+): Promise<{ customers: Customer[]; nextCursor?: string }> {
+  let response: V3PageResponse<Customer>;
+  let href: string;
+  if (input.cursor) {
+    href = parseV3Cursor(input.cursor, CUSTOMER_CURSOR_PATHS).href;
+    response = await api.get<V3PageResponse<Customer>>(href);
+  } else {
+    const { url, params } = planCustomerRequest(input);
+    href = buildHelpScoutUrl(url, params);
+    response = await api.get<V3PageResponse<Customer>>(url, params);
   }
+  const rawNext = response._links?.next?.href;
+  const nextHref = rawNext ? new URL(rawNext, href).toString() : undefined;
+  return {
+    customers: response._embedded?.customers || [],
+    nextCursor:
+      nextHref && isAllowedV3Href(nextHref, CUSTOMER_CURSOR_PATHS)
+        ? encodeV3Cursor({ href: nextHref, skip: 0 })
+        : undefined,
+  };
 }
 
 /**
@@ -807,9 +829,7 @@ export function registerTools(server: McpServer, api: HelpScoutAPI): void {
             "Help Scout's v3 API always returns customers newest-created first; sortField/sortOrder can't change that. Filter with modifiedSince or createdSince instead.",
           );
         }
-        const { url, params } = planCustomerRequest(input);
-        const response = await api.get<V3PageResponse<Customer>>(url, params);
-        const customers = response._embedded?.customers || [];
+        const { customers, nextCursor } = await fetchCustomerPage(api, input);
         const slim = customers.map((c) => {
           const {
             _embedded,
@@ -828,7 +848,7 @@ export function registerTools(server: McpServer, api: HelpScoutAPI): void {
         return textResult({
           results: await redactCustomerList(slim),
           returnedCount: customers.length,
-          nextCursor: nextCustomerCursor(response),
+          nextCursor,
           usage:
             "Use customer.id with getCustomer for full profile or searchConversations(customerIds).",
         });
@@ -845,10 +865,7 @@ export function registerTools(server: McpServer, api: HelpScoutAPI): void {
     SearchCustomersByEmailShape,
     async (input): Promise<CallToolResult> => {
       try {
-        const { url, params } = planCustomerRequest(input);
-        const response = await api.get<V3PageResponse<Customer>>(url, params);
-        const customers = response._embedded?.customers || [];
-        const nextCursor = nextCustomerCursor(response);
+        const { customers, nextCursor } = await fetchCustomerPage(api, input);
 
         return textResult({
           results: await redactCustomerList(customers),
@@ -856,7 +873,7 @@ export function registerTools(server: McpServer, api: HelpScoutAPI): void {
           searchedEmail: input.email,
           nextCursor,
           note:
-            "v3 API uses cursor-based pagination. Pass nextCursor back as cursor for more results.",
+            "Pass nextCursor back as cursor for more results; it carries this search's filters.",
         });
       } catch (err) {
         return errorResult(err, "searchCustomersByEmail", api.userEmail);

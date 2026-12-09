@@ -210,7 +210,7 @@ export const ListCustomersShape = {
   cursor: z
     .string()
     .optional()
-    .describe("Previous nextCursor; resend the same filters."),
+    .describe("Previous nextCursor; it carries the filters."),
 };
 
 export const SearchCustomersByEmailShape = {

@@ -216,7 +216,7 @@ describe("planConversationRequest — Search Conversations", () => {
 describe("planCustomerRequest", () => {
   it("uses List Customers with typed filters when there is no query", () => {
     expect(
-      planCustomerRequest({ firstName: "Amanda", modifiedSince: "2024-02-27", cursor: "abc" }),
+      planCustomerRequest({ firstName: "Amanda", modifiedSince: "2024-02-27" }),
     ).toEqual({
       url: "https://api.helpscout.net/v3/customers",
       params: {
@@ -225,7 +225,6 @@ describe("planCustomerRequest", () => {
         lastName: undefined,
         modifiedSince: "2024-02-27T00:00:00Z",
         createdSince: undefined,
-        cursor: "abc",
       },
     });
   });
@@ -233,7 +232,7 @@ describe("planCustomerRequest", () => {
   it("uses Search Customers with the query alone when no typed filter is given", () => {
     expect(planCustomerRequest({ query: "phone:5551234" })).toEqual({
       url: "https://api.helpscout.net/v3/customers/search",
-      params: { query: "phone:5551234", cursor: undefined },
+      params: { query: "phone:5551234" },
     });
   });
 

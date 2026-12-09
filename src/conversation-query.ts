@@ -247,6 +247,9 @@ export function planConversationRequest(input: ConversationFilters): Conversatio
 export const V3_CUSTOMERS_URL = `${HELPSCOUT_API_V3_BASE}/customers`;
 export const V3_CUSTOMERS_SEARCH_URL = `${HELPSCOUT_API_V3_BASE}/customers/search`;
 
+/** Paths a customer cursor may point at (see `parseV3Cursor`). */
+export const CUSTOMER_CURSOR_PATHS = ["/v3/customers", "/v3/customers/search"];
+
 export interface CustomerFilters {
   email?: string;
   firstName?: string;
@@ -254,7 +257,6 @@ export interface CustomerFilters {
   query?: string;
   modifiedSince?: string;
   createdSince?: string;
-  cursor?: string;
 }
 
 /**
@@ -262,7 +264,7 @@ export interface CustomerFilters {
  * typed filters. With one it is Search Customers, which takes no other
  * parameter, so the typed filters become clauses AND-ed onto the query, the
  * way Help Scout's migration guide maps them (`modifiedSince` becomes a
- * `modifiedAt` range). A cursor is v3's own, resent with the same filters.
+ * `modifiedAt` range).
  */
 export function planCustomerRequest(f: CustomerFilters): {
   url: string;
@@ -279,7 +281,6 @@ export function planCustomerRequest(f: CustomerFilters): {
         lastName: f.lastName,
         modifiedSince,
         createdSince,
-        cursor: f.cursor,
       },
     };
   }
@@ -291,5 +292,5 @@ export function planCustomerRequest(f: CustomerFilters): {
   if (createdSince) parts.push(`createdAt:[${createdSince} TO *]`);
   const query = parts.length === 1 ? f.query : parts.join(" AND ");
   if (query.length > MAX_SEARCH_QUERY_LENGTH) throw queryTooLong(query.length);
-  return { url: V3_CUSTOMERS_SEARCH_URL, params: { query, cursor: f.cursor } };
+  return { url: V3_CUSTOMERS_SEARCH_URL, params: { query } };
 }

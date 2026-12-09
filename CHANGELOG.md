@@ -35,9 +35,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Raw `query` uses v3 search syntax: `inbox`/`inboxId` replace
     `mailbox`/`mailboxid`, and `contactId` replaces `customerIds`.
   - `inboxId` must be numeric.
-  - `listCustomers` takes `email`, `createdSince` and `cursor` (v3's own,
-    resent with the same filters) instead of `page`, `sortField` and
-    `sortOrder`. A `page` above 1 returns an error rather than page 1. A `query` uses v3 Search Customers, with the other filters
+  - `listCustomers` takes `email`, `createdSince` and `cursor` instead of
+    `page`, `sortField` and `sortOrder`. A `page` above 1, or a sort other
+    than v3's fixed newest-created-first, returns an error. Customer cursors
+    are opaque too and carry their search's filters. A `query` uses v3 Search Customers, with the other filters
     AND-ed onto it.
   - `searchCustomersByEmail` with a `query` now uses v3 Search Customers.
     v3 List Customers rejects `query`, so these calls previously failed.
