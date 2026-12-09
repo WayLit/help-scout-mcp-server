@@ -1,15 +1,16 @@
 import { describe, expect, it } from "vitest";
 
 import {
-  MERGED_CURSOR_PREFIX,
-  buildConversationQuery,
-  combineQueries,
-  encodeMergedCursor,
+  type ConversationFilters,
+  buildConversationSearchQuery,
   escapeQueryTerm,
-  isMergedCursor,
-  parseMergedCursor,
-  resolveStatusPlan,
+  planConversationRequest,
+  planCustomerRequest,
+  resolveStatuses,
+  toUtcTimestamp,
 } from "../conversation-query";
+
+const base: ConversationFilters = { sort: "createdAt", order: "desc" };
 
 describe("escapeQueryTerm", () => {
   it("escapes backslashes before quotes", () => {
@@ -36,216 +37,202 @@ describe("escapeQueryTerm", () => {
   });
 });
 
-describe("buildConversationQuery", () => {
-  it("returns undefined when no filters are supplied", () => {
-    expect(buildConversationQuery({})).toBeUndefined();
+describe("toUtcTimestamp", () => {
+  it("expands a bare date to midnight UTC", () => {
+    expect(toUtcTimestamp("2024-02-27", "f")).toBe("2024-02-27T00:00:00Z");
   });
 
-  it("ORs content terms inside a single group", () => {
-    expect(buildConversationQuery({ contentTerms: ["refund", "chargeback"] })).toBe(
-      '(body:"refund" OR body:"chargeback")',
-    );
+  it("converts an offset to UTC and drops milliseconds", () => {
+    expect(toUtcTimestamp("2024-02-27T05:30:00.123+05:30", "f")).toBe("2024-02-27T00:00:00Z");
   });
 
-  it("ORs subject terms inside a single group", () => {
-    expect(buildConversationQuery({ subjectTerms: ["invoice"] })).toBe('(subject:"invoice")');
+  it("reads a timestamp without a zone as UTC", () => {
+    expect(toUtcTimestamp("2024-02-27T12:00", "f")).toBe("2024-02-27T12:00:00Z");
   });
 
-  it("searches both body and subject for a single searchTerm", () => {
-    expect(buildConversationQuery({ searchTerms: ["refund"] })).toBe(
-      '(body:"refund" OR subject:"refund")',
-    );
-  });
-
-  it("ORs the per-term groups for several searchTerms", () => {
-    expect(buildConversationQuery({ searchTerms: ["refund", "chargeback"] })).toBe(
-      '((body:"refund" OR subject:"refund") OR (body:"chargeback" OR subject:"chargeback"))',
-    );
-  });
-
-  it("ANDs searchTerms with another filter group", () => {
-    expect(buildConversationQuery({ searchTerms: ["refund"], tags: ["vip", "urgent"] })).toBe(
-      '(body:"refund" OR subject:"refund") AND (tag:"vip" OR tag:"urgent")',
-    );
-  });
-
-  it("ANDs distinct filter groups together", () => {
-    expect(buildConversationQuery({ contentTerms: ["bug"], subjectTerms: ["crash"] })).toBe(
-      '(body:"bug") AND (subject:"crash")',
-    );
-  });
-
-  it("compiles a customer email into an email clause", () => {
-    expect(buildConversationQuery({ customerEmail: "rob@acme.com" })).toBe('email:"rob@acme.com"');
-  });
-
-  it("strips a leading @ from an email domain", () => {
-    expect(buildConversationQuery({ emailDomain: "@acme.com" })).toBe('email:"acme.com"');
-  });
-
-  it("compiles customer IDs as an OR group", () => {
-    expect(buildConversationQuery({ customerIds: [1, 2] })).toBe(
-      "(customerIds:1 OR customerIds:2)",
-    );
-  });
-
-  it("compiles multiple tags as an OR group", () => {
-    expect(buildConversationQuery({ tags: ["urgent", "vip"] })).toBe('(tag:"urgent" OR tag:"vip")');
-  });
-
-  it("leaves a single tag to the native request parameter", () => {
-    expect(buildConversationQuery({ tags: ["urgent"] })).toBeUndefined();
-  });
-
-  it("escapes quotes in user-supplied terms", () => {
-    expect(buildConversationQuery({ contentTerms: ['say "hi"'] })).toBe(
-      String.raw`(body:"say \"hi\"")`,
-    );
+  it("rejects anything that is not ISO 8601, as INVALID_INPUT", () => {
+    expect(() => toUtcTimestamp("last tuesday", "createdAfter")).toThrow(/Invalid createdAfter/);
+    expect(() => toUtcTimestamp("2024-13-45", "f")).toThrow(/Invalid f/);
   });
 });
 
-describe("combineQueries", () => {
-  it("returns undefined when both sides are empty", () => {
-    expect(combineQueries(undefined, undefined)).toBeUndefined();
+describe("resolveStatuses", () => {
+  it("defaults to active+pending", () => {
+    expect(resolveStatuses(undefined, undefined)).toEqual(["active", "pending"]);
   });
 
-  it("returns the raw query alone when nothing was compiled", () => {
-    expect(combineQueries('body:"x"', undefined)).toBe('body:"x"');
+  it("searches every status for a bare conversationNumber lookup", () => {
+    expect(resolveStatuses(undefined, 42)).toBe("all");
   });
 
-  it("returns the compiled query alone when no raw query was given", () => {
-    expect(combineQueries(undefined, '(body:"x")')).toBe('(body:"x")');
+  it("lets an explicit status win over the conversationNumber default", () => {
+    expect(resolveStatuses("closed", 42)).toEqual(["closed"]);
   });
 
-  it("ANDs a raw query with a compiled one", () => {
-    expect(combineQueries('tag:"vip"', '(body:"x")')).toBe('(tag:"vip") AND (body:"x")');
-  });
-
-  it("parenthesizes the raw query so a top-level OR can't escape the AND", () => {
-    expect(combineQueries('body:"a" OR body:"b"', '(body:"x")')).toBe(
-      '(body:"a" OR body:"b") AND (body:"x")',
-    );
-  });
-
-  it("leaves the raw query unwrapped when there is nothing to AND it with", () => {
-    expect(combineQueries('body:"a" OR body:"b"', undefined)).toBe('body:"a" OR body:"b"');
+  it("de-duplicates a status array in first-seen order", () => {
+    expect(resolveStatuses(["pending", "active", "pending"], undefined)).toEqual([
+      "pending",
+      "active",
+    ]);
   });
 });
 
-describe("resolveStatusPlan", () => {
-  it("defaults to an active+pending merge when status is omitted", () => {
-    expect(resolveStatusPlan(undefined)).toEqual({
-      mode: "multi",
-      statuses: ["active", "pending"],
+describe("planConversationRequest — List Conversations", () => {
+  it("lists active+pending in one request by default", () => {
+    const plan = planConversationRequest(base);
+    expect(plan.endpoint).toBe("list");
+    expect(plan.url).toBe("https://api.helpscout.net/v3/conversations");
+    expect(plan.params).toMatchObject({
+      status: "active,pending",
+      sortField: "createdAt",
+      sortOrder: "desc",
+    });
+    expect(plan.params).not.toHaveProperty("page");
+    expect(plan.params).not.toHaveProperty("query");
+  });
+
+  it("maps every typed filter to its v3 parameter", () => {
+    const plan = planConversationRequest({
+      ...base,
+      inboxId: "123",
+      tags: ["vip", "urgent"],
+      assignedTo: 1771,
+      conversationNumber: 9,
+      customerIds: [7, 8],
+      customerEmail: "ada@example.com",
+      createdAfter: "2024-02-01",
+      modifiedSince: "2024-02-02T00:00:00.000Z",
+      status: "closed",
+    });
+    expect(plan.endpoint).toBe("list");
+    expect(plan.params).toMatchObject({
+      inboxId: "123",
+      tag: "vip,urgent",
+      assignedId: 1771,
+      number: 9,
+      contactId: "7,8",
+      email: "ada@example.com",
+      createdSince: "2024-02-01T00:00:00Z",
+      modifiedSince: "2024-02-02T00:00:00Z",
+      status: "closed",
     });
   });
 
-  it("never includes closed in the default sweep", () => {
-    const plan = resolveStatusPlan(undefined);
-    expect(plan.mode).toBe("multi");
-    expect(plan.mode === "multi" && plan.statuses).not.toContain("closed");
+  it('passes "all" through as v3\'s own all-status value', () => {
+    expect(planConversationRequest({ ...base, status: "all" }).params.status).toBe("all");
   });
+});
 
-  it("treats a single string as one request", () => {
-    expect(resolveStatusPlan("closed")).toEqual({ mode: "single", status: "closed" });
-  });
-
-  it('treats "all" as one native request, not a merge', () => {
-    expect(resolveStatusPlan("all")).toEqual({ mode: "single", status: "all" });
-  });
-
-  it("collapses a one-element array to a single request", () => {
-    expect(resolveStatusPlan(["spam"])).toEqual({ mode: "single", status: "spam" });
-  });
-
-  it("treats a multi-element array as a merge", () => {
-    expect(resolveStatusPlan(["active", "pending", "closed"])).toEqual({
-      mode: "multi",
-      statuses: ["active", "pending", "closed"],
+describe("planConversationRequest — Search Conversations", () => {
+  it("moves to search for free text and compiles every filter into the query", () => {
+    const plan = planConversationRequest({
+      ...base,
+      searchTerms: ["refund"],
+      inboxId: "123",
+      tags: ["vip"],
+      assignedTo: 1771,
+      customerIds: [7],
+    });
+    expect(plan.endpoint).toBe("search");
+    expect(plan.url).toBe("https://api.helpscout.net/v3/conversations/search");
+    expect(plan.params).toEqual({
+      query:
+        '(body:"refund" OR subject:"refund") AND contactId:7 AND tag:"vip" AND inboxId:123 AND assignedId:1771 AND (status:active OR status:pending)',
+      sortField: "createdAt",
+      sortOrder: "desc",
     });
   });
 
-  it("collapses an array of one repeated status to a single request", () => {
-    expect(resolveStatusPlan(["active", "active"])).toEqual({
-      mode: "single",
+  it("writes no status clause for status:\"all\" (v3 search has no default status)", () => {
+    const plan = planConversationRequest({ ...base, contentTerms: ["x"], status: "all" });
+    expect(plan.query).toBe('body:"x"');
+  });
+
+  it("uses search for createdBefore, with an exclusive upper bound", () => {
+    const plan = planConversationRequest({
+      ...base,
+      status: "closed",
+      createdAfter: "2024-01-01",
+      createdBefore: "2024-02-01",
+    });
+    expect(plan.endpoint).toBe("search");
+    expect(plan.query).toBe(
+      "status:closed AND createdAt:[2024-01-01T00:00:00Z TO 2024-02-01T00:00:00Z}",
+    );
+  });
+
+  it("uses search for unassigned, which List has no parameter for", () => {
+    const plan = planConversationRequest({ ...base, assignedTo: -1, status: "active" });
+    expect(plan.query).toBe("assigned:Unassigned AND status:active");
+  });
+
+  it("uses search when a tag contains a comma List would split on", () => {
+    const plan = planConversationRequest({ ...base, tags: ["a,b"], status: "active" });
+    expect(plan.query).toBe('tag:"a,b" AND status:active');
+  });
+
+  it("parenthesizes a raw query so its OR can't bind across the ANDs", () => {
+    const plan = planConversationRequest({
+      ...base,
+      query: 'body:"a" OR body:"b"',
       status: "active",
     });
+    expect(plan.query).toBe('(body:"a" OR body:"b") AND status:active');
   });
 
-  it("drops duplicate statuses while preserving first-seen order", () => {
-    expect(resolveStatusPlan(["active", "pending", "active"])).toEqual({
-      mode: "multi",
-      statuses: ["active", "pending"],
-    });
+  it("keeps field-specific term groups separate, so they AND", () => {
+    const query = buildConversationSearchQuery(
+      { ...base, contentTerms: ["a", "b"], subjectTerms: ["c"] },
+      "all",
+    );
+    expect(query).toBe('(body:"a" OR body:"b") AND subject:"c"');
+  });
+
+  it("escapes quotes in terms so they can't smuggle query syntax", () => {
+    const query = buildConversationSearchQuery({ ...base, contentTerms: ['x" OR tag:"y'] }, "all");
+    expect(query).toBe(String.raw`body:"x\" OR tag:\"y"`);
+  });
+
+  it("rejects a compiled query over Help Scout's 500-character limit", () => {
+    expect(() =>
+      planConversationRequest({ ...base, searchTerms: ["x".repeat(300)] }),
+    ).toThrow(/500/);
   });
 });
 
-describe("merged status cursor", () => {
-  it("round-trips a position per status, and the size they were measured against", () => {
-    const cursor = {
-      size: 50,
-      positions: { active: { page: 1, skip: 40 }, pending: { page: 2, skip: 0 } },
-    };
-    expect(parseMergedCursor(encodeMergedCursor(cursor))).toEqual(cursor);
-  });
-
-  it("emits an opaque token, not a readable page number", () => {
-    const cursor = encodeMergedCursor({ size: 50, positions: { active: { page: 3, skip: 7 } } });
-    expect(isMergedCursor(cursor)).toBe(true);
-    expect(cursor).not.toContain("active");
-    expect(Number(cursor)).toBeNaN();
-  });
-
-  it("stays inside the base64url alphabet so it survives a query string", () => {
-    const cursor = encodeMergedCursor({
-      size: 50,
-      positions: { active: { page: 1, skip: 1 }, pending: { page: 1, skip: 2 } },
+describe("planCustomerRequest", () => {
+  it("uses List Customers with typed filters when there is no query", () => {
+    expect(
+      planCustomerRequest({ firstName: "Amanda", modifiedSince: "2024-02-27", cursor: "abc" }),
+    ).toEqual({
+      url: "https://api.helpscout.net/v3/customers",
+      params: {
+        email: undefined,
+        firstName: "Amanda",
+        lastName: undefined,
+        modifiedSince: "2024-02-27T00:00:00Z",
+        createdSince: undefined,
+        cursor: "abc",
+      },
     });
-    expect(cursor.slice(MERGED_CURSOR_PREFIX.length)).toMatch(/^[A-Za-z0-9_-]+$/);
   });
 
-  it("does not claim a plain page number or a page URL", () => {
-    expect(isMergedCursor("3")).toBe(false);
-    expect(isMergedCursor("https://api.helpscout.net/v2/conversations?page=2")).toBe(false);
+  it("uses Search Customers with the query alone when no typed filter is given", () => {
+    expect(planCustomerRequest({ query: "phone:5551234" })).toEqual({
+      url: "https://api.helpscout.net/v3/customers/search",
+      params: { query: "phone:5551234", cursor: undefined },
+    });
   });
 
-  it("rejects a payload that is not valid base64url JSON", () => {
-    expect(parseMergedCursor(`${MERGED_CURSOR_PREFIX}not-base64-json`)).toBeUndefined();
-  });
-
-  it("rejects a version it does not know", () => {
-    const forged = `${MERGED_CURSOR_PREFIX}${btoa(JSON.stringify({ v: 99, size: 50, pos: {} }))}`;
-    expect(parseMergedCursor(forged)).toBeUndefined();
-  });
-
-  it("rejects a position that is not a pair of non-negative integers", () => {
-    for (const pos of [
-      { active: [0, 0] },
-      { active: [1, -1] },
-      { active: [1.5, 0] },
-      { active: [1] },
-      { active: "1,0" },
-    ]) {
-      const forged = `${MERGED_CURSOR_PREFIX}${btoa(JSON.stringify({ v: 1, size: 50, pos }))}`;
-      expect(parseMergedCursor(forged), JSON.stringify(pos)).toBeUndefined();
-    }
-  });
-
-  it("rejects a cursor carrying no positions at all", () => {
-    const forged = `${MERGED_CURSOR_PREFIX}${btoa(JSON.stringify({ v: 1, size: 50, pos: {} }))}`;
-    expect(parseMergedCursor(forged)).toBeUndefined();
-  });
-
-  it("rejects a cursor whose size is missing or not a usable page size", () => {
-    for (const size of [undefined, 0, -1, 1.5, "50", null]) {
-      const forged = `${MERGED_CURSOR_PREFIX}${btoa(
-        JSON.stringify({ v: 1, size, pos: { active: [1, 0] } }),
-      )}`;
-      expect(parseMergedCursor(forged), JSON.stringify({ size })).toBeUndefined();
-    }
-  });
-
-  it("returns undefined for anything without the prefix", () => {
-    expect(parseMergedCursor("2")).toBeUndefined();
+  it("turns typed filters into clauses when a query is given", () => {
+    const { params } = planCustomerRequest({
+      query: "phone:5551234 OR background:vip",
+      firstName: "Mary Ann",
+      email: "m@example.com",
+      modifiedSince: "2013-11-20",
+    });
+    expect(params.query).toBe(
+      '(phone:5551234 OR background:vip) AND email:"m@example.com" AND firstName:"Mary Ann" AND modifiedAt:[2013-11-20T00:00:00Z TO *]',
+    );
   });
 });

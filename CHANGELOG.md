@@ -15,12 +15,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Conversation and customer listing and search now use Help Scout's v3 API.
+  Help Scout retires the v2 `GET /v2/conversations` and `GET /v2/customers`
+  endpoints on 2027-03-01, after which they return an error.
+  - `searchConversations` uses v3 List Conversations for typed filters and
+    v3 Search Conversations when it needs `searchTerms`, `contentTerms`,
+    `subjectTerms`, `query`, `createdBefore` or `assignedTo: -1`. Several
+    statuses are now one request (v3 takes a comma-separated `status`) instead
+    of a client-side merge, and `createdBefore` is applied by Help Scout
+    instead of filtering the fetched page.
+  - `nextCursor` is a new opaque cursor. Page numbers, v2 page URLs and the
+    old merged multi-status cursors are rejected; drop the cursor to start
+    over. The cursor carries the search's filters, so other filter inputs are
+    ignored while paging.
+  - `pagination` is now `{ returned, hasMore }`. v3 has no total counts, so
+    `totalAvailable` and `totalByStatus` are gone.
+  - `sort` accepts only `createdAt`, `modifiedAt`, `number` and
+    `waitingSince`, the fields v3 can sort by.
+  - Raw `query` uses v3 search syntax: `inbox`/`inboxId` replace
+    `mailbox`/`mailboxid`, and `contactId` replaces `customerIds`.
+  - `inboxId` must be numeric.
+  - `listCustomers` takes `email`, `createdSince` and `cursor` (v3's own,
+    resent with the same filters) instead of `page`, `sortField` and
+    `sortOrder`. A `query` uses v3 Search Customers, with the other filters
+    AND-ed onto it.
+  - `searchCustomersByEmail` with a `query` now uses v3 Search Customers.
+    v3 List Customers rejects `query`, so these calls previously failed.
+  - The `helpscout://conversations` resource reads v3: `inboxId` replaces
+    `mailbox` (still accepted), and `cursor` (the previous read's
+    `nextCursor`) replaces `page`.
+
 - `OAUTH_ALLOWED_REDIRECT_HOSTS` is no longer set in `wrangler.jsonc` or
   `wrangler.custom.jsonc.example`. As a committed var, every deploy reset it to
   `claude.ai`, discarding hosts added in the dashboard, and it clashed with the
   `wrangler secret put` setup the docs describe. Deployments that relied on the
   committed `claude.ai` default must now set it themselves; without it, only
   loopback redirects are accepted.
+
+### Removed
+
+- `searchConversations` `folderId` and `emailDomain`, and `listCustomers`
+  `mailbox`: v3 can't filter by folder, by email domain, or customers by
+  inbox. Passing one returns an `INVALID_INPUT` error instead of being
+  dropped silently, which would widen the results.
 
 ## [3.0.0] - 2026-08-25
 

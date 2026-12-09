@@ -16,6 +16,28 @@ import type { Env } from "./types";
 
 const HELPSCOUT_API_BASE = "https://api.helpscout.net/v2";
 
+/**
+ * Base URL of Help Scout's v3 Mailbox API. Only the list and search endpoints
+ * live here (v2 `GET /conversations` and `GET /customers` retire on
+ * 2027-03-01); every other call stays on v2. `HelpScoutAPI.get` takes an
+ * absolute URL, so v3 calls pass `${HELPSCOUT_API_V3_BASE}/...`.
+ */
+export const HELPSCOUT_API_V3_BASE = "https://api.helpscout.net/v3";
+
+/**
+ * One page of a v3 list or search response. v3 pages by cursor: the next page
+ * is `_links.next.href`, absent on the last page. There is no total count and
+ * no page number.
+ */
+export interface V3PageResponse<T> {
+  _embedded?: Record<string, T[]>;
+  _links?: {
+    self?: { href: string };
+    first?: { href: string };
+    next?: { href: string };
+  };
+}
+
 /** Matches the parts of Help Scout's v2 paginated response we care about. */
 export interface PaginatedResponse<T> {
   _embedded?: Record<string, T[]>;
@@ -211,12 +233,21 @@ export class HelpScoutAPI {
     return result;
   }
 
-  /** Drop every cached GET keyed to this endpoint (any param combination). */
+  /**
+   * Drop every cached GET keyed to this endpoint (any param combination).
+   * v3 next pages are fetched by their absolute `_links.next.href`, which
+   * carries its params in the URL itself, so those keys are matched by the
+   * `endpoint?` prefix as well.
+   */
   private async invalidateEndpointCache(endpoint: string): Promise<void> {
-    const prefix = `cache:GET:${endpoint}:`;
-    const stale = await this.storage.list({ prefix });
-    if (stale.size === 0) return;
-    await this.storage.delete([...stale.keys()]);
+    const lists = await Promise.all(
+      [`cache:GET:${endpoint}:`, `cache:GET:${endpoint}?`].map((prefix) =>
+        this.storage.list({ prefix }),
+      ),
+    );
+    const keys = lists.flatMap((l) => [...l.keys()]);
+    if (keys.length === 0) return;
+    await this.storage.delete(keys);
   }
 
   /**
@@ -326,21 +357,7 @@ export class HelpScoutAPI {
   }
 
   private buildUrl(endpoint: string, params?: Record<string, unknown>): string {
-    const base = endpoint.startsWith("http")
-      ? endpoint
-      : `${HELPSCOUT_API_BASE}${endpoint.startsWith("/") ? endpoint : `/${endpoint}`}`;
-    const url = new URL(base);
-    if (params) {
-      for (const [k, v] of Object.entries(params)) {
-        if (v === undefined || v === null || v === "") continue;
-        if (Array.isArray(v)) {
-          for (const item of v) url.searchParams.append(k, String(item));
-        } else {
-          url.searchParams.set(k, String(v));
-        }
-      }
-    }
-    return url.toString();
+    return buildHelpScoutUrl(endpoint, params);
   }
 
   private async transformError(res: Response): Promise<HelpScoutApiError> {
@@ -367,4 +384,27 @@ export class HelpScoutAPI {
     }
     return new HelpScoutApiError("UPSTREAM_ERROR", message, status);
   }
+}
+
+/**
+ * Build a request URL: `endpoint` is a path relative to /v2 or an absolute URL.
+ * Undefined, null and empty-string params are dropped (v3 rejects a blank
+ * value with 400); arrays repeat the key.
+ */
+export function buildHelpScoutUrl(endpoint: string, params?: Record<string, unknown>): string {
+  const base = endpoint.startsWith("http")
+    ? endpoint
+    : `${HELPSCOUT_API_BASE}${endpoint.startsWith("/") ? endpoint : `/${endpoint}`}`;
+  const url = new URL(base);
+  if (params) {
+    for (const [k, v] of Object.entries(params)) {
+      if (v === undefined || v === null || v === "") continue;
+      if (Array.isArray(v)) {
+        for (const item of v) url.searchParams.append(k, String(item));
+      } else {
+        url.searchParams.set(k, String(v));
+      }
+    }
+  }
+  return url.toString();
 }

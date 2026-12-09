@@ -19,7 +19,7 @@ export const SearchConversationsShape = {
     .string()
     .optional()
     .describe(
-      'Raw Help Scout query syntax, e.g. (body:"keyword"). The convenience filters below compile into query syntax and are AND-ed onto this.',
+      'Raw Help Scout v3 search syntax, e.g. body:"refund" AND inbox:"Support". v3 field names: subject, body, email, contactId, tag, inboxId, assignedId, status, number, createdAt, modifiedAt. Other filters are AND-ed onto it.',
     ),
 
   // Content search
@@ -39,11 +39,11 @@ export const SearchConversationsShape = {
     .describe('Match any of these terms in the subject (compiled to subject:"term").'),
 
   // Identity
-  customerEmail: z.string().optional().describe("Match conversations involving this email."),
-  emailDomain: z
+  customerEmail: z
     .string()
     .optional()
-    .describe('Match any email at this domain, e.g. "acme.com".'),
+    .describe("Match conversations with a customer at this exact email address."),
+  emailDomain: z.string().optional().describe("No longer supported by Help Scout; returns an error."),
   customerIds: z
     .array(z.number().int().min(0))
     .max(100)
@@ -52,7 +52,7 @@ export const SearchConversationsShape = {
 
   // Structural
   assignedTo: z.number().int().min(-1).optional().describe("Assignee user ID (-1 for unassigned)."),
-  folderId: z.number().int().min(0).optional(),
+  folderId: z.number().int().optional().describe("No longer supported by Help Scout; returns an error."),
   conversationNumber: z
     .number()
     .int()
@@ -61,18 +61,15 @@ export const SearchConversationsShape = {
     .describe("Look up a single ticket by its number, e.g. 12345."),
 
   // Scope
-  inboxId: z.string().optional(),
-  tags: z
-    .array(z.string())
-    .optional()
-    .describe("Match any of these tags. One tag uses the native filter; several compile to an OR."),
+  inboxId: z.string().regex(/^\d+$/, "Inbox ID must be numeric").optional(),
+  tags: z.array(z.string()).optional().describe("Match any of these tags."),
 
   // Status
   status: z
     .union([ConversationStatus, z.literal("all"), z.array(ConversationStatus).min(1)])
     .optional()
     .describe(
-      'Omit to search active+pending in parallel (closed excluded as noise), except for a conversationNumber lookup, which searches every status. Pass one status, an array of statuses to sweep and merge, or "all".',
+      'Omit to search active+pending (closed excluded as noise), except for a conversationNumber lookup, which searches every status. Pass one status, an array of statuses, or "all".',
     ),
 
   // Dates
@@ -81,29 +78,14 @@ export const SearchConversationsShape = {
   modifiedSince: z.string().optional(),
 
   // Paging and shaping
-  limit: z.number().min(1).max(100).default(50),
+  limit: z.number().int().min(1).max(100).default(50),
   cursor: z
     .string()
     .optional()
     .describe(
-      "Pass a previous response's nextCursor back unchanged for the next page. A multi-status search returns an opaque cursor tied to the search that issued it: keep the same `status` and `limit` while paging with it, or drop it to start over.",
+      "Pass a previous response's nextCursor back unchanged for the next page. The cursor carries the search's filters and sort; other filter inputs are ignored while paging.",
     ),
-  sort: z
-    .enum([
-      "createdAt",
-      "modifiedAt",
-      "number",
-      "waitingSince",
-      "customerName",
-      "customerEmail",
-      "mailboxId",
-      "status",
-      "subject",
-    ])
-    .default("createdAt")
-    .describe(
-      "On a multi-status search the ordering applies across the merged window, not globally: each status is paginated independently, so only the fetched rows can be ordered together. Rows whose payload omits the sort field keep a round-robin interleave of the per-status results, so no one status fills the window.",
-    ),
+  sort: z.enum(["createdAt", "modifiedAt", "number", "waitingSince"]).default("createdAt"),
   order: z.enum(["asc", "desc"]).default("desc"),
   fields: z.array(z.string()).optional(),
 };
@@ -209,16 +191,22 @@ export const GetCustomerShape = {
 };
 
 export const ListCustomersShape = {
-  firstName: z.string().optional(),
-  lastName: z.string().optional(),
-  query: z.string().optional().describe('Advanced query syntax, e.g. (email:"john@example.com")'),
-  mailbox: z.number().optional(),
+  firstName: z.string().optional().describe("Whole first name, case-insensitive."),
+  lastName: z.string().optional().describe("Whole last name, case-insensitive."),
+  email: z.string().optional().describe("One whole email address, case-insensitive."),
+  query: z
+    .string()
+    .optional()
+    .describe(
+      'Help Scout v3 customer search syntax, e.g. email:"john@example.com" OR phone:5551234. Fields: firstName, lastName, email, phone, background, createdAt, modifiedAt; AND/OR only.',
+    ),
+  mailbox: z.number().optional().describe("No longer supported by Help Scout; returns an error."),
   modifiedSince: z.string().optional(),
-  sortField: z
-    .enum(["createdAt", "firstName", "lastName", "modifiedAt"])
-    .default("createdAt"),
-  sortOrder: z.enum(["asc", "desc"]).default("desc"),
-  page: z.number().min(1).default(1),
+  createdSince: z.string().optional(),
+  cursor: z
+    .string()
+    .optional()
+    .describe("A previous response's nextCursor. Pass the same filters with it."),
 };
 
 export const SearchCustomersByEmailShape = {

@@ -1,10 +1,16 @@
 /**
- * Help Scout query-syntax compilation for conversation search.
+ * Request planning for conversation search against Help Scout's v3 API.
  *
- * Lives outside `tools.ts` so the compiler can be unit-tested directly
- * without standing up an McpServer, and so `tools.ts` stops growing. Nothing
- * here does I/O or touches MCP types.
+ * v3 splits v2's single `GET /conversations` in two: List Conversations takes
+ * typed filters as URL parameters, and Search Conversations takes only a
+ * `query` expression. `planConversationRequest` picks the endpoint a set of
+ * filters needs and builds its parameters.
+ *
+ * Lives outside `tools.ts` so the planner can be unit-tested directly
+ * without standing up an McpServer. Nothing here does I/O or touches MCP types.
  */
+
+import { HELPSCOUT_API_V3_BASE, HelpScoutApiError } from "./helpscout-api";
 
 /**
  * Escape Help Scout query syntax to prevent injection.
@@ -20,199 +26,251 @@ export function escapeQueryTerm(term: string): string {
   return term.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
 }
 
-export interface ConversationQueryFilters {
+export const V3_CONVERSATIONS_URL = `${HELPSCOUT_API_V3_BASE}/conversations`;
+export const V3_CONVERSATIONS_SEARCH_URL = `${HELPSCOUT_API_V3_BASE}/conversations/search`;
+
+/** Help Scout v3 rejects a longer `query` on its search endpoints. */
+export const MAX_SEARCH_QUERY_LENGTH = 500;
+
+export function queryTooLong(length: number): HelpScoutApiError {
+  return new HelpScoutApiError(
+    "INVALID_INPUT",
+    `The compiled search query is ${length} characters; Help Scout allows ${MAX_SEARCH_QUERY_LENGTH}. Use fewer terms, tags or customer IDs.`,
+  );
+}
+
+/** Paths a conversation cursor may point at (see `parseV3Cursor`). */
+export const CONVERSATION_CURSOR_PATHS = ["/v3/conversations", "/v3/conversations/search"];
+
+export interface ConversationFilters {
+  query?: string;
   searchTerms?: string[];
   contentTerms?: string[];
   subjectTerms?: string[];
   customerEmail?: string;
-  emailDomain?: string;
   customerIds?: number[];
+  assignedTo?: number;
+  conversationNumber?: number;
+  inboxId?: string;
   tags?: string[];
+  status?: string | string[];
+  createdAfter?: string;
+  createdBefore?: string;
+  modifiedSince?: string;
+  sort: string;
+  order: string;
+}
+
+export type ConversationRequestPlan = {
+  endpoint: "list" | "search";
+  url: string;
+  params: Record<string, unknown>;
+  /** The statuses searched, or "all". */
+  statuses: string[] | "all";
+  /** The compiled search expression, on the search endpoint only. */
+  query?: string;
+};
+
+/**
+ * Normalize an ISO 8601 date or timestamp to the full UTC timestamp v3
+ * requires (`2024-02-27T00:00:00Z`). A bare date is midnight UTC; an offset is
+ * converted to UTC; milliseconds are dropped.
+ */
+export function toUtcTimestamp(value: string, field: string): string {
+  const iso = /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})?)?$/;
+  const parsed = iso.test(value)
+    ? new Date(/T/.test(value) && !/(Z|[+-]\d{2}:\d{2})$/.test(value) ? `${value}Z` : value)
+    : undefined;
+  if (!parsed || Number.isNaN(parsed.getTime())) {
+    throw new HelpScoutApiError(
+      "INVALID_INPUT",
+      `Invalid ${field}: ${value}. Expected an ISO 8601 date or timestamp, e.g. 2024-02-27 or 2024-02-27T12:00:00Z.`,
+    );
+  }
+  return parsed.toISOString().replace(/\.\d{3}Z$/, "Z");
 }
 
 /**
- * Compile the convenience filters into Help Scout query syntax: each group is
- * OR-ed internally, groups are AND-ed together. Returns undefined when no
- * filter was supplied, so callers can fall back to a raw `query`.
- *
- * A single tag is deliberately NOT compiled here — the caller passes it as the
- * native `tag` request parameter instead. Only a multi-tag OR needs query
- * syntax, and the native parameter is the path already proven in production.
+ * Resolve the `status` input. Omitted means active+pending: closed tickets
+ * are usually noise for "what's open right now". A bare conversationNumber
+ * lookup searches every status, because people look up old ticket numbers
+ * precisely when those tickets are resolved; an explicit status always wins.
+ * Arrays are de-duplicated in first-seen order.
+ */
+export function resolveStatuses(
+  status: string | string[] | undefined,
+  conversationNumber: number | undefined,
+): string[] | "all" {
+  if (status === undefined) {
+    return conversationNumber !== undefined ? "all" : ["active", "pending"];
+  }
+  if (status === "all") return "all";
+  return [...new Set(Array.isArray(status) ? status : [status])];
+}
+
+/** OR a list of clauses, parenthesized when there is more than one. */
+function anyOf(clauses: string[]): string {
+  return clauses.length === 1 ? clauses[0] : `(${clauses.join(" OR ")})`;
+}
+
+const quoted = (term: string) => `"${escapeQueryTerm(term)}"`;
+
+/**
+ * Compile every filter into a v3 Search Conversations expression: each group
+ * is OR-ed internally, groups are AND-ed together. Search takes no typed
+ * filters alongside `query`, so status, inbox, tags and dates become clauses
+ * too. v3 Search has no default status, so the status clause is always
+ * written unless every status was asked for.
  *
  * `searchTerms` matches either field, so it is the right default for "find
- * tickets mentioning X"; `contentTerms`/`subjectTerms` stay field-specific and,
- * being separate groups, AND with each other.
+ * tickets mentioning X"; `contentTerms`/`subjectTerms` stay field-specific
+ * and, being separate groups, AND with each other.
  */
-export function buildConversationQuery(input: ConversationQueryFilters): string | undefined {
+export function buildConversationSearchQuery(
+  input: ConversationFilters,
+  statuses: string[] | "all",
+): string {
   const parts: string[] = [];
+  // A caller-supplied OR must not bind across the ANDs that follow, so the
+  // raw query is always parenthesized. Every other group is self-contained.
+  if (input.query) parts.push(`(${input.query})`);
   if (input.searchTerms?.length) {
-    // One group per term, each matching either field, all OR-ed together.
-    const perTerm = input.searchTerms.map(
-      (t) => `(body:"${escapeQueryTerm(t)}" OR subject:"${escapeQueryTerm(t)}")`,
-    );
-    parts.push(perTerm.length === 1 ? perTerm[0] : `(${perTerm.join(" OR ")})`);
+    parts.push(anyOf(input.searchTerms.map((t) => `(body:${quoted(t)} OR subject:${quoted(t)})`)));
   }
   if (input.contentTerms?.length) {
-    parts.push(`(${input.contentTerms.map((t) => `body:"${escapeQueryTerm(t)}"`).join(" OR ")})`);
+    parts.push(anyOf(input.contentTerms.map((t) => `body:${quoted(t)}`)));
   }
   if (input.subjectTerms?.length) {
-    parts.push(
-      `(${input.subjectTerms.map((t) => `subject:"${escapeQueryTerm(t)}"`).join(" OR ")})`,
-    );
+    parts.push(anyOf(input.subjectTerms.map((t) => `subject:${quoted(t)}`)));
   }
-  if (input.customerEmail) {
-    parts.push(`email:"${escapeQueryTerm(input.customerEmail)}"`);
-  }
-  if (input.emailDomain) {
-    parts.push(`email:"${escapeQueryTerm(input.emailDomain.replace("@", ""))}"`);
-  }
+  if (input.customerEmail) parts.push(`email:${quoted(input.customerEmail)}`);
   if (input.customerIds?.length) {
-    parts.push(`(${input.customerIds.map((id) => `customerIds:${id}`).join(" OR ")})`);
+    parts.push(anyOf(input.customerIds.map((id) => `contactId:${id}`)));
   }
-  if (input.tags && input.tags.length > 1) {
-    parts.push(`(${input.tags.map((t) => `tag:"${escapeQueryTerm(t)}"`).join(" OR ")})`);
+  if (input.tags?.length) parts.push(anyOf(input.tags.map((t) => `tag:${quoted(t)}`)));
+  if (input.inboxId) parts.push(`inboxId:${input.inboxId}`);
+  if (input.assignedTo !== undefined) {
+    parts.push(input.assignedTo === -1 ? "assigned:Unassigned" : `assignedId:${input.assignedTo}`);
   }
-  return parts.length > 0 ? parts.join(" AND ") : undefined;
+  if (input.conversationNumber !== undefined) parts.push(`number:${input.conversationNumber}`);
+  if (statuses !== "all") parts.push(anyOf(statuses.map((s) => `status:${s}`)));
+  if (input.createdAfter || input.createdBefore) {
+    const from = input.createdAfter ? toUtcTimestamp(input.createdAfter, "createdAfter") : "*";
+    const to = input.createdBefore ? toUtcTimestamp(input.createdBefore, "createdBefore") : "*";
+    // createdBefore is exclusive: a conversation created at that instant is not "before" it.
+    parts.push(`createdAt:[${from} TO ${to}}`);
+  }
+  if (input.modifiedSince) {
+    parts.push(`modifiedAt:[${toUtcTimestamp(input.modifiedSince, "modifiedSince")} TO *]`);
+  }
+  return parts.join(" AND ");
 }
 
 /**
- * AND a compiled filter expression onto a caller-supplied raw query.
- *
- * The raw query is parenthesized before the AND: a caller-supplied top-level
- * OR (`body:"a" OR body:"b"`) would otherwise bind as
- * `body:"a" OR (body:"b" AND ...)` under Lucene precedence and silently return
- * the wrong rows. Every group buildConversationQuery emits is already
- * self-parenthesized, so the raw operand is the only one that needs wrapping —
- * and only when there is something to AND it with.
+ * Whether the filters need Search Conversations: free text, a raw query, an
+ * upper date bound, or "unassigned" have no List Conversations parameter, and
+ * a tag containing a comma can't ride in List's comma-separated `tag`.
  */
-export function combineQueries(
-  rawQuery: string | undefined,
-  compiled: string | undefined,
-): string | undefined {
-  if (!rawQuery) return compiled;
-  if (!compiled) return rawQuery;
-  return `(${rawQuery}) AND ${compiled}`;
-}
-
-export type StatusPlan = { mode: "single"; status: string } | { mode: "multi"; statuses: string[] };
-
-/**
- * Resolve the `status` input into a concrete request plan.
- *
- * Omitted means active+pending merged: closed tickets are usually noise for
- * "what's open right now". "all" is Help Scout's own all-status request, so it
- * stays a single call rather than becoming a client-side merge.
- *
- * A status array is de-duplicated first (first-seen order wins): a repeated
- * status would otherwise issue an identical request per copy and double-count
- * the merged `totalAvailable`.
- */
-export function resolveStatusPlan(status: string | string[] | undefined): StatusPlan {
-  if (status === undefined) {
-    return { mode: "multi", statuses: ["active", "pending"] };
-  }
-  if (Array.isArray(status)) {
-    const unique = [...new Set(status)];
-    return unique.length === 1
-      ? { mode: "single", status: unique[0] }
-      : { mode: "multi", statuses: unique };
-  }
-  return { mode: "single", status };
-}
-
-/** Where one status of a merged sweep resumes: an upstream page, and how many
- *  of that page's rows a previous response already delivered. */
-export interface StatusPosition {
-  page: number;
-  skip: number;
-}
-
-export type StatusPositions = Record<string, StatusPosition>;
-
-/**
- * A merged sweep's resume state: one position per status, plus the page size
- * those positions were measured against.
- *
- * The size has to travel with them. A `{page, skip}` pair only locates a row
- * relative to a page size — page 2 of 10 is rows 11-20, page 2 of 50 is rows
- * 51-100 — so a cursor replayed under a different `limit` would resume
- * somewhere else entirely and step over everything in between. Carrying the
- * size lets the caller-facing layer refuse that instead of silently skipping.
- */
-export interface MergedCursor {
-  size: number;
-  positions: StatusPositions;
+function needsSearch(input: ConversationFilters): boolean {
+  return Boolean(
+    input.query ||
+    input.searchTerms?.length ||
+    input.contentTerms?.length ||
+    input.subjectTerms?.length ||
+    input.createdBefore ||
+    input.assignedTo === -1 ||
+    input.tags?.some((t) => t.includes(",")),
+  );
 }
 
 /**
- * Marks a cursor as a merged multi-status position set. A plain page number
- * and a Help Scout page URL are the other two cursor forms `searchConversations`
- * accepts, and neither can start with this, so the prefix alone decides which
- * parser runs.
+ * Plan the first request of a conversation search. List Conversations is
+ * preferred: it is one rate-limit unit per page (Search counts as two) and
+ * merges several statuses server-side from one comma-separated `status`.
  */
-export const MERGED_CURSOR_PREFIX = "hsm1.";
+export function planConversationRequest(input: ConversationFilters): ConversationRequestPlan {
+  const statuses = resolveStatuses(input.status, input.conversationNumber);
+  const sorting = { sortField: input.sort, sortOrder: input.order };
 
-const MERGED_CURSOR_VERSION = 1;
+  if (needsSearch(input)) {
+    const query = buildConversationSearchQuery(input, statuses);
+    if (query.length > MAX_SEARCH_QUERY_LENGTH) throw queryTooLong(query.length);
+    return {
+      endpoint: "search",
+      url: V3_CONVERSATIONS_SEARCH_URL,
+      params: { query, ...sorting },
+      statuses,
+      query,
+    };
+  }
 
-/** Positions are stored as `[page, skip]` pairs: a cursor rides in a JSON tool
- *  result and then back out in the next call, so the compact form is worth it. */
-type EncodedPosition = [number, number];
+  return {
+    endpoint: "list",
+    url: V3_CONVERSATIONS_URL,
+    params: {
+      status: statuses === "all" ? "all" : statuses.join(","),
+      inboxId: input.inboxId,
+      tag: input.tags?.join(","),
+      assignedId: input.assignedTo,
+      number: input.conversationNumber,
+      contactId: input.customerIds?.join(","),
+      email: input.customerEmail,
+      createdSince: input.createdAfter && toUtcTimestamp(input.createdAfter, "createdAfter"),
+      modifiedSince: input.modifiedSince && toUtcTimestamp(input.modifiedSince, "modifiedSince"),
+      ...sorting,
+    },
+    statuses,
+  };
+}
 
-export function isMergedCursor(cursor: string): boolean {
-  return cursor.startsWith(MERGED_CURSOR_PREFIX);
+// ── Customers ──────────────────────────────────────────────────────────────
+
+export const V3_CUSTOMERS_URL = `${HELPSCOUT_API_V3_BASE}/customers`;
+export const V3_CUSTOMERS_SEARCH_URL = `${HELPSCOUT_API_V3_BASE}/customers/search`;
+
+export interface CustomerFilters {
+  email?: string;
+  firstName?: string;
+  lastName?: string;
+  query?: string;
+  modifiedSince?: string;
+  createdSince?: string;
+  cursor?: string;
 }
 
 /**
- * Encode one position per status into an opaque cursor.
- *
- * Opaque on purpose. A merged sweep paginates each status independently, so
- * the position set is the only honest description of "where the last response
- * stopped" — but its shape is ours to change, and a caller that parsed it
- * would pin it. Base64url keeps it safe to hand back through a query string.
+ * Plan a v3 customer request. Without a `query` it is List Customers with
+ * typed filters. With one it is Search Customers, which takes no other
+ * parameter, so the typed filters become clauses AND-ed onto the query, the
+ * way Help Scout's migration guide maps them (`modifiedSince` becomes a
+ * `modifiedAt` range). A cursor is v3's own, resent with the same filters.
  */
-export function encodeMergedCursor({ size, positions }: MergedCursor): string {
-  const pos: Record<string, EncodedPosition> = {};
-  for (const [status, { page, skip }] of Object.entries(positions)) {
-    pos[status] = [page, skip];
+export function planCustomerRequest(f: CustomerFilters): {
+  url: string;
+  params: Record<string, unknown>;
+} {
+  const modifiedSince = f.modifiedSince && toUtcTimestamp(f.modifiedSince, "modifiedSince");
+  const createdSince = f.createdSince && toUtcTimestamp(f.createdSince, "createdSince");
+  if (!f.query) {
+    return {
+      url: V3_CUSTOMERS_URL,
+      params: {
+        email: f.email,
+        firstName: f.firstName,
+        lastName: f.lastName,
+        modifiedSince,
+        createdSince,
+        cursor: f.cursor,
+      },
+    };
   }
-  const packed = btoa(JSON.stringify({ v: MERGED_CURSOR_VERSION, size, pos }));
-  return MERGED_CURSOR_PREFIX + packed.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
-
-/**
- * Decode a merged cursor, or return undefined if it is not one we can use —
- * wrong prefix, corrupt payload, a version we don't know, a size that isn't a
- * usable page size, or a position that isn't a plausible page/skip pair.
- *
- * Every field is re-validated rather than trusted: the cursor makes a round
- * trip through the caller, so a forged one could otherwise drive `page` to a
- * negative or fractional value in an upstream request, or `skip` to a value
- * that silently discards a whole window.
- */
-export function parseMergedCursor(cursor: string): MergedCursor | undefined {
-  if (!isMergedCursor(cursor)) return undefined;
-  const packed = cursor.slice(MERGED_CURSOR_PREFIX.length);
-  let decoded: unknown;
-  try {
-    decoded = JSON.parse(atob(packed.replace(/-/g, "+").replace(/_/g, "/")));
-  } catch {
-    return undefined;
-  }
-  if (typeof decoded !== "object" || decoded === null) return undefined;
-  const { v, size, pos } = decoded as { v?: unknown; size?: unknown; pos?: unknown };
-  if (v !== MERGED_CURSOR_VERSION) return undefined;
-  if (!Number.isInteger(size) || (size as number) < 1) return undefined;
-  if (typeof pos !== "object" || pos === null) return undefined;
-
-  const positions: StatusPositions = {};
-  for (const [status, value] of Object.entries(pos as Record<string, unknown>)) {
-    if (!Array.isArray(value) || value.length !== 2) return undefined;
-    const [page, skip] = value;
-    if (!Number.isInteger(page) || (page as number) < 1) return undefined;
-    if (!Number.isInteger(skip) || (skip as number) < 0) return undefined;
-    positions[status] = { page: page as number, skip: skip as number };
-  }
-  // An empty set would resume nothing; a cursor that resumes nothing is a bug
-  // at the other end, not an empty result set.
-  return Object.keys(positions).length > 0 ? { size: size as number, positions } : undefined;
+  const parts = [`(${f.query})`];
+  if (f.email) parts.push(`email:${quoted(f.email)}`);
+  if (f.firstName) parts.push(`firstName:${quoted(f.firstName)}`);
+  if (f.lastName) parts.push(`lastName:${quoted(f.lastName)}`);
+  if (modifiedSince) parts.push(`modifiedAt:[${modifiedSince} TO *]`);
+  if (createdSince) parts.push(`createdAt:[${createdSince} TO *]`);
+  const query = parts.length === 1 ? f.query : parts.join(" AND ");
+  if (query.length > MAX_SEARCH_QUERY_LENGTH) throw queryTooLong(query.length);
+  return { url: V3_CUSTOMERS_SEARCH_URL, params: { query, cursor: f.cursor } };
 }

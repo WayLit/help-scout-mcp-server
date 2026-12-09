@@ -333,4 +333,31 @@ describe("HelpScoutAPI.post", () => {
     expect(storage.raw.has("cache:GET:/conversations/1:")).toBe(false);
     expect(storage.raw.has("cache:GET:/conversations/1/threads:")).toBe(false);
   });
+
+  it("invalidates v3 pages fetched by absolute href along with the base endpoint", async () => {
+    const ud = fakeUserDO({ initialTokens: validTokens });
+    globalThis.fetch = vi.fn(async () =>
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    ) as typeof fetch;
+
+    const storage = fakeStorage();
+    const api = new HelpScoutAPI(buildEnv(ud.namespace), storage as never, "user@example.com");
+    const list = "https://api.helpscout.net/v3/conversations";
+    const nextPage = `${list}?status=active&cursor=abc`;
+    const other = "https://api.helpscout.net/v3/customers?cursor=abc";
+    await api.get(list, { status: "active" });
+    await api.get(nextPage);
+    await api.get(other);
+    expect(storage.raw.size).toBe(3);
+
+    globalThis.fetch = vi.fn(async () => new Response(null, { status: 201 })) as typeof fetch;
+    await api.post("/conversations", { subject: "Hi" }, { invalidate: [list] });
+
+    expect(storage.raw.has(`cache:GET:${list}:{"status":"active"}`)).toBe(false);
+    expect(storage.raw.has(`cache:GET:${nextPage}:`)).toBe(false);
+    expect(storage.raw.has(`cache:GET:${other}:`)).toBe(true);
+  });
 });
