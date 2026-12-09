@@ -40,9 +40,9 @@ When a user mentions an inbox by name:
 \`searchConversations\` is the single conversation search tool. Reach for:
 - \`searchTerms\` for keyword search — matches either the subject or the body, the right default when the caller just wants "tickets mentioning X"
 - \`contentTerms\` (body-only) / \`subjectTerms\` (subject-only) to target one field specifically — passing both narrows to conversations matching in both, it does not widen the search
-- \`customerEmail\` / \`emailDomain\` / \`customerIds\` to scope to a customer — pair with \`status: "all"\` when reviewing a customer's history, since the default omits closed tickets
-- \`assignedTo\` / \`folderId\` / \`conversationNumber\` for structural lookups
-- \`query\` for raw Help Scout syntax when you need full control
+- \`customerEmail\` (a full address) / \`customerIds\` to scope to a customer — pair with \`status: "all"\` when reviewing a customer's history, since the default omits closed tickets
+- \`assignedTo\` / \`conversationNumber\` for structural lookups
+- \`query\` for raw Help Scout v3 search syntax when you need full control
 
 ## Status Handling
 
@@ -153,13 +153,15 @@ Combine results, dedupe by id, then triage with \`getConversationSummary\`.`);
   "createdAfter": "<${hoursNum}-hours-ago-iso>",
   "limit": 100,
   "sort": "createdAt",
-  "order": "desc"
+  "order": "desc",
+  "fields": ["id", "number", "status", "subject", "createdAt"]
 }
 \`\`\`
-3. Summarize: total count, status breakdown, most recent.
-4. ${
+3. Help Scout returns no total count. While the response has a \`nextCursor\`, call \`searchConversations\` again with \`{ "cursor": "<nextCursor>", "limit": 100, "fields": ["id", "status"] }\` and add up the pages, up to 10 pages in all.
+4. Summarize: total count, status breakdown, most recent. If a \`nextCursor\` remains after 10 pages, say the count is partial (at least N).
+5. ${
         includeThreadsBool
-          ? "Use `getConversationSummary` per conversation, then `getThreads` for important ones."
+          ? "Use `getConversationSummary` on up to 10 of the most recent or important conversations, then `getThreads` for the ones that need it."
           : "Use `getConversationSummary` on the most recent for a quick overview."
       }`);
     },

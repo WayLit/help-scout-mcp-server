@@ -12,9 +12,41 @@
  */
 import type { DurableObjectStorage } from "@cloudflare/workers-types";
 
+import { logger } from "./logger";
 import type { Env } from "./types";
 
 const HELPSCOUT_API_BASE = "https://api.helpscout.net/v2";
+
+/**
+ * Base URL of Help Scout's v3 Mailbox API. Only the list and search endpoints
+ * live here (v2 `GET /conversations` and `GET /customers` retire on
+ * 2027-03-01); every other call stays on v2. `HelpScoutAPI.get` takes an
+ * absolute URL, so v3 calls pass `${HELPSCOUT_API_V3_BASE}/...`.
+ */
+export const HELPSCOUT_API_V3_BASE = "https://api.helpscout.net/v3";
+
+/**
+ * Cache entries listed per round trip when invalidating. list() returns the
+ * cached bodies too, so batches stay small to bound memory.
+ */
+const INVALIDATION_BATCH = 32;
+
+/** Longer cache keys are hashed; Durable Object storage caps keys at 2 KiB. */
+const MAX_PLAIN_CACHE_KEY_BYTES = 1024;
+
+/**
+ * One page of a v3 list or search response. v3 pages by cursor: the next page
+ * is `_links.next.href`, absent on the last page. There is no total count and
+ * no page number.
+ */
+export interface V3PageResponse<T> {
+  _embedded?: Record<string, T[]>;
+  _links?: {
+    self?: { href: string };
+    first?: { href: string };
+    next?: { href: string };
+  };
+}
 
 /** Matches the parts of Help Scout's v2 paginated response we care about. */
 export interface PaginatedResponse<T> {
@@ -150,10 +182,28 @@ export class HelpScoutAPI {
     });
   }
 
-  /** Stable cache key per endpoint+params. Per-user is implicit (each user has their own DO). */
-  private buildCacheKey(endpoint: string, params?: Record<string, unknown>): string {
+  /**
+   * Stable cache key per endpoint+params. Per-user is implicit (each user has
+   * their own DO).
+   *
+   * A percent-encoded v3 search href can push a plain key past Durable Object
+   * storage's 2 KiB key limit, and the failed cache write would fail the
+   * request, so a long key's variable part (params and any query string) is
+   * hashed. Short keys keep their plain form: changing it would strand every
+   * existing entry, since expiry is only enforced when an exact key is read.
+   * The path stays in clear either way, which is what lets
+   * `invalidateEndpointCache` find every variant by prefix.
+   */
+  private async buildCacheKey(endpoint: string, params?: Record<string, unknown>): Promise<string> {
     const paramStr = params ? JSON.stringify(params, Object.keys(params).sort()) : "";
-    return `cache:GET:${endpoint}:${paramStr}`;
+    const plain = `cache:GET:${endpoint}:${paramStr}`;
+    if (new TextEncoder().encode(plain).length <= MAX_PLAIN_CACHE_KEY_BYTES) return plain;
+    const q = endpoint.indexOf("?");
+    const path = q === -1 ? endpoint : endpoint.slice(0, q);
+    const variable = (q === -1 ? "" : endpoint.slice(q)) + paramStr;
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(variable));
+    const hex = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+    return `cache:GET:${path}:#${hex}`;
   }
 
   /**
@@ -165,7 +215,7 @@ export class HelpScoutAPI {
     params?: Record<string, unknown>,
     cacheOptions?: { ttl?: number },
   ): Promise<T> {
-    const cacheKey = this.buildCacheKey(endpoint, params);
+    const cacheKey = await this.buildCacheKey(endpoint, params);
     const cached = await this.getCached<T>(cacheKey);
     if (cached !== undefined) return cached;
 
@@ -206,17 +256,39 @@ export class HelpScoutAPI {
   ): Promise<{ data: T; headers: Headers }> {
     const url = this.buildUrl(endpoint);
     const result = await this.executeWithRetry<T>(url, { method: "POST", body });
-    const targets = opts?.invalidate ?? [endpoint];
-    await Promise.all(targets.map((e) => this.invalidateEndpointCache(e)));
+    // The write already happened upstream: a cache failure must not report it
+    // as failed, or the caller retries and creates a duplicate. One family at
+    // a time, so their batches never sit in memory together.
+    for (const target of opts?.invalidate ?? [endpoint]) {
+      try {
+        await this.invalidateEndpointCache(target);
+      } catch (err) {
+        logger.warn("Cache invalidation after POST failed", {
+          endpoint: target,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
     return result;
   }
 
-  /** Drop every cached GET keyed to this endpoint (any param combination). */
+  /**
+   * Drop every cached GET keyed to this endpoint (any param combination).
+   * v3 next pages are fetched by absolute href, with their params in the URL,
+   * so their plain keys are matched by the `endpoint?` prefix as well.
+   */
   private async invalidateEndpointCache(endpoint: string): Promise<void> {
-    const prefix = `cache:GET:${endpoint}:`;
-    const stale = await this.storage.list({ prefix });
-    if (stale.size === 0) return;
-    await this.storage.delete([...stale.keys()]);
+    for (const prefix of [`cache:GET:${endpoint}:`, `cache:GET:${endpoint}?`]) {
+      // In batches: list() returns values too, and entries linger until their
+      // exact key is read, so one unbounded list could load a lot of bodies.
+      // Deleting each batch means the next list starts over from the front.
+      while (true) {
+        const batch = await this.storage.list({ prefix, limit: INVALIDATION_BATCH });
+        if (batch.size === 0) break;
+        await this.storage.delete([...batch.keys()]);
+        if (batch.size < INVALIDATION_BATCH) break;
+      }
+    }
   }
 
   /**
@@ -326,21 +398,7 @@ export class HelpScoutAPI {
   }
 
   private buildUrl(endpoint: string, params?: Record<string, unknown>): string {
-    const base = endpoint.startsWith("http")
-      ? endpoint
-      : `${HELPSCOUT_API_BASE}${endpoint.startsWith("/") ? endpoint : `/${endpoint}`}`;
-    const url = new URL(base);
-    if (params) {
-      for (const [k, v] of Object.entries(params)) {
-        if (v === undefined || v === null || v === "") continue;
-        if (Array.isArray(v)) {
-          for (const item of v) url.searchParams.append(k, String(item));
-        } else {
-          url.searchParams.set(k, String(v));
-        }
-      }
-    }
-    return url.toString();
+    return buildHelpScoutUrl(endpoint, params);
   }
 
   private async transformError(res: Response): Promise<HelpScoutApiError> {
@@ -367,4 +425,27 @@ export class HelpScoutAPI {
     }
     return new HelpScoutApiError("UPSTREAM_ERROR", message, status);
   }
+}
+
+/**
+ * Build a request URL: `endpoint` is a path relative to /v2 or an absolute URL.
+ * Undefined, null and empty-string params are dropped (v3 rejects a blank
+ * value with 400); arrays repeat the key.
+ */
+export function buildHelpScoutUrl(endpoint: string, params?: Record<string, unknown>): string {
+  const base = endpoint.startsWith("http")
+    ? endpoint
+    : `${HELPSCOUT_API_BASE}${endpoint.startsWith("/") ? endpoint : `/${endpoint}`}`;
+  const url = new URL(base);
+  if (params) {
+    for (const [k, v] of Object.entries(params)) {
+      if (v === undefined || v === null || v === "") continue;
+      if (Array.isArray(v)) {
+        for (const item of v) url.searchParams.append(k, String(item));
+      } else {
+        url.searchParams.set(k, String(v));
+      }
+    }
+  }
+  return url.toString();
 }

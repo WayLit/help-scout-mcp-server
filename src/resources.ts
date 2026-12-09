@@ -21,8 +21,16 @@ import type { ReadResourceResult } from "@modelcontextprotocol/sdk/types.js";
 import {
   HelpScoutAPI,
   type PaginatedResponse,
+  type V3PageResponse,
+  buildHelpScoutUrl,
 } from "./helpscout-api";
-import { redactThreads } from "./redaction";
+import {
+  CONVERSATION_CURSOR_PATHS,
+  V3_CONVERSATIONS_URL,
+  toUtcTimestamp,
+} from "./conversation-query";
+import { collectV3Pages, encodeV3Cursor, parseV3Cursor } from "./v3-paging";
+import { redactConversationList, redactThreads } from "./redaction";
 
 interface Inbox {
   id: number;
@@ -107,24 +115,40 @@ export function registerResources(server: McpServer, api: HelpScoutAPI): void {
   );
 
   // ── conversations ────────────────────────────────────────────────────
+  // One v3 List Conversations page per read. `inboxId` replaces v2's
+  // `mailbox` (still accepted as an alias); `cursor` is the previous read's
+  // nextCursor. v3 has no page numbers, so `page` is refused rather than
+  // silently returning page 1.
   const readConversations = async (uri: URL): Promise<ReadResourceResult> => {
     const params = parseSearchParams(uri.href);
-    const queryParams: Record<string, unknown> = {
-      page: parseBoundedInt(params.page, 1, 1, 10_000, "page"),
-      size: parseBoundedInt(params.size, 50, 1, 50, "size"),
-    };
-    if (params.mailbox) queryParams.mailbox = params.mailbox;
-    if (params.status) queryParams.status = params.status;
-    if (params.tag) queryParams.tag = params.tag;
-    if (params.modifiedSince) queryParams.modifiedSince = params.modifiedSince;
-    const response = await api.get<PaginatedResponse<Conversation>>(
-      "/conversations",
-      queryParams,
-    );
+    if (params.page !== undefined && params.page !== "1") {
+      throw new Error("page is no longer supported: pass the previous read's nextCursor as cursor");
+    }
+    const start = params.cursor
+      ? parseV3Cursor(params.cursor, CONVERSATION_CURSOR_PATHS)
+      : {
+          href: buildHelpScoutUrl(V3_CONVERSATIONS_URL, {
+            inboxId: params.inboxId || params.mailbox,
+            status: params.status,
+            tag: params.tag,
+            modifiedSince:
+              params.modifiedSince && toUtcTimestamp(params.modifiedSince, "modifiedSince"),
+          }),
+          skip: 0,
+        };
+    const { items, next } = await collectV3Pages<Conversation>({
+      start,
+      limit: parseBoundedInt(params.size, 50, 1, 50, "size"),
+      embeddedKey: "conversations",
+      allowedPaths: CONVERSATION_CURSOR_PATHS,
+      fetchPage: (href) => api.get<V3PageResponse<Conversation>>(href),
+      maxPages: 2,
+    });
     return jsonResource(uri.href, {
-      conversations: response._embedded?.conversations ?? [],
-      pagination: response.page,
-      links: response._links,
+      // Redacted like searchConversations' results: this resource accepts
+      // that tool's cursors, so it must not be a way around its redaction.
+      conversations: await redactConversationList(items),
+      nextCursor: next ? encodeV3Cursor(next) : undefined,
     });
   };
   server.registerResource(

@@ -3,11 +3,11 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
-import { MERGED_CURSOR_PREFIX, encodeMergedCursor, parseMergedCursor } from "../conversation-query";
 import { HelpScoutApiError } from "../helpscout-api";
 import { configureRedaction } from "../redaction";
-import { SearchConversationsShape } from "../schemas";
+import { SearchConversationsShape, SearchCustomersByEmailShape } from "../schemas";
 import { registerTools } from "../tools";
+import { encodeV3Cursor } from "../v3-paging";
 
 const EXPECTED_TOOL_NAMES = [
   "searchConversations",
@@ -173,278 +173,10 @@ describe("listAllInboxes", () => {
   });
 });
 
-describe("SearchConversationsShape", () => {
-  const schema = z.object(SearchConversationsShape);
-
-  it("accepts a status array and rejects an empty one", () => {
-    expect(schema.safeParse({ status: ["active", "closed"] }).success).toBe(true);
-    expect(schema.safeParse({ status: [] }).success).toBe(false);
-  });
-
-  it("accepts the structured sort fields", () => {
-    expect(schema.safeParse({ sort: "waitingSince" }).success).toBe(true);
-    expect(schema.safeParse({ sort: "customerEmail" }).success).toBe(true);
-  });
-
-  it("accepts tags as an array and rejects a bare string", () => {
-    expect(schema.safeParse({ tags: ["urgent"] }).success).toBe(true);
-    expect(schema.safeParse({ tags: "urgent" }).success).toBe(false);
-  });
-});
-
-describe("searchConversations status defaults", () => {
-  const emptyPage = { _embedded: { conversations: [] }, page: { totalElements: 0 } };
-
-  function queriedStatuses(api: ReturnType<typeof fakeApi>): string[] {
-    return api.get.mock.calls
-      .map((c) => (c[1] as { status?: string } | undefined)?.status)
-      .filter((s): s is string => typeof s === "string");
-  }
-
-  it("defaults to active+pending and never queries closed", async () => {
-    const { api, tools } = setupServer();
-    api.get.mockResolvedValue(emptyPage);
-
-    const result = await tools.searchConversations.handler(
-      { limit: 50, sort: "createdAt", order: "desc" },
-      {},
-    );
-    const payload = parseResult(result) as {
-      searchInfo: { statusesSearched: string[] };
-    };
-
-    expect(queriedStatuses(api).sort()).toEqual(["active", "pending"]);
-    expect(queriedStatuses(api)).not.toContain("closed");
-    expect(payload.searchInfo.statusesSearched.sort()).toEqual(["active", "pending"]);
-  });
-
-  it("searches only closed when status:\"closed\" is requested", async () => {
-    const { api, tools } = setupServer();
-    api.get.mockResolvedValue(emptyPage);
-
-    await tools.searchConversations.handler(
-      { status: "closed", limit: 50, sort: "createdAt", order: "desc" },
-      {},
-    );
-
-    expect(api.get).toHaveBeenCalledTimes(1);
-    expect(queriedStatuses(api)).toEqual(["closed"]);
-  });
-});
-
-describe("searchConversations cursor pagination", () => {
-  const emptyPage = { _embedded: { conversations: [] }, page: { totalElements: 0 } };
-
-  it("advances to the requested page for a numeric cursor with status set", async () => {
-    const { api, tools } = setupServer();
-    api.get.mockResolvedValue(emptyPage);
-
-    await tools.searchConversations.handler(
-      { status: "active", cursor: "3", limit: 50, sort: "createdAt", order: "desc" },
-      {},
-    );
-
-    expect(api.get).toHaveBeenCalledTimes(1);
-    const [, params] = api.get.mock.calls[0] as [string, Record<string, unknown>];
-    expect(params.page).toBe(3);
-  });
-
-  it("fetches the page URL directly for a URL cursor with status set", async () => {
-    const { api, tools } = setupServer();
-    const nextHref = "https://api.helpscout.net/v2/conversations?page=2&status=active";
-    api.get.mockResolvedValue(emptyPage);
-
-    await tools.searchConversations.handler(
-      { status: "active", cursor: nextHref, limit: 50, sort: "createdAt", order: "desc" },
-      {},
-    );
-
-    expect(api.get).toHaveBeenCalledTimes(1);
-    expect(api.get).toHaveBeenCalledWith(nextHref);
-  });
-
-  it("rejects a URL cursor when status is not set (ambiguous multi-status merge)", async () => {
-    const { tools } = setupServer();
-    const nextHref = "https://api.helpscout.net/v2/conversations?page=2";
-
-    const result = await tools.searchConversations.handler(
-      { cursor: nextHref, limit: 50, sort: "createdAt", order: "desc" },
-      {},
-    );
-
-    const payload = parseResult(result) as { error?: string };
-    expect(result.isError).toBe(true);
-    expect(payload.error).toBe("INVALID_INPUT");
-  });
-
-  it("rejects a non-numeric, non-URL cursor", async () => {
-    const { tools } = setupServer();
-
-    const result = await tools.searchConversations.handler(
-      { status: "active", cursor: "not-a-page", limit: 50, sort: "createdAt", order: "desc" },
-      {},
-    );
-
-    const payload = parseResult(result) as { error?: string };
-    expect(result.isError).toBe(true);
-    expect(payload.error).toBe("INVALID_INPUT");
-  });
-
-  it("rejects a cursor URL pointing at a non-Help Scout host (SSRF)", async () => {
-    const { api, tools } = setupServer();
-
-    const result = await tools.searchConversations.handler(
-      {
-        status: "active",
-        cursor: "https://attacker.example.com/steal?token=1",
-        limit: 50,
-        sort: "createdAt",
-        order: "desc",
-      },
-      {},
-    );
-
-    const payload = parseResult(result) as { error?: string };
-    expect(result.isError).toBe(true);
-    expect(payload.error).toBe("INVALID_INPUT");
-    expect(api.get).not.toHaveBeenCalled();
-  });
-
-  it("rejects a cursor URL with a Help Scout-lookalike host (SSRF)", async () => {
-    const { api, tools } = setupServer();
-
-    const result = await tools.searchConversations.handler(
-      {
-        status: "active",
-        cursor: "https://api.helpscout.net.attacker.com/v2/conversations?page=2",
-        limit: 50,
-        sort: "createdAt",
-        order: "desc",
-      },
-      {},
-    );
-
-    const payload = parseResult(result) as { error?: string };
-    expect(result.isError).toBe(true);
-    expect(payload.error).toBe("INVALID_INPUT");
-    expect(api.get).not.toHaveBeenCalled();
-  });
-
-  it("applies a numeric cursor to both parallel status calls in the default merge", async () => {
-    const { api, tools } = setupServer();
-    api.get.mockResolvedValue(emptyPage);
-
-    await tools.searchConversations.handler(
-      { cursor: "2", limit: 50, sort: "createdAt", order: "desc" },
-      {},
-    );
-
-    for (const call of api.get.mock.calls) {
-      const params = call[1] as Record<string, unknown>;
-      expect(params.page).toBe(2);
-    }
-  });
-
-  it("surfaces nextCursor from the API response for single-status search", async () => {
-    const { api, tools } = setupServer();
-    api.get.mockResolvedValue({
-      _embedded: { conversations: [] },
-      page: { totalElements: 0 },
-      _links: { next: { href: "https://api.helpscout.net/v2/conversations?page=2" } },
-    });
-
-    const result = await tools.searchConversations.handler(
-      { status: "active", limit: 50, sort: "createdAt", order: "desc" },
-      {},
-    );
-
-    const payload = parseResult(result) as { nextCursor?: string };
-    expect(payload.nextCursor).toBe("https://api.helpscout.net/v2/conversations?page=2");
-  });
-});
-
-describe("searchConversations structural cursor pagination", () => {
-  const page = { _embedded: { conversations: [] }, page: { totalElements: 0 } };
-
-  it("advances to the requested page for a numeric cursor", async () => {
-    const { api, tools } = setupServer();
-    api.get.mockResolvedValue(page);
-
-    await tools.searchConversations.handler(
-      { assignedTo: 1, cursor: "4", status: "all", sort: "createdAt", order: "desc", limit: 50 },
-      {},
-    );
-
-    expect(api.get).toHaveBeenCalledTimes(1);
-    const [, params] = api.get.mock.calls[0] as [string, Record<string, unknown>];
-    expect(params.page).toBe(4);
-  });
-
-  it("fetches the page URL directly for a URL cursor", async () => {
-    const { api, tools } = setupServer();
-    const nextHref = "https://api.helpscout.net/v2/conversations?page=2&assigned_to=1";
-    api.get.mockResolvedValue(page);
-
-    await tools.searchConversations.handler(
-      {
-        assignedTo: 1,
-        cursor: nextHref,
-        status: "all",
-        sort: "createdAt",
-        order: "desc",
-        limit: 50,
-      },
-      {},
-    );
-
-    expect(api.get).toHaveBeenCalledTimes(1);
-    expect(api.get).toHaveBeenCalledWith(nextHref);
-  });
-
-  it("rejects a non-numeric, non-URL cursor", async () => {
-    const { tools } = setupServer();
-
-    const result = await tools.searchConversations.handler(
-      {
-        assignedTo: 1,
-        cursor: "bogus",
-        status: "all",
-        sort: "createdAt",
-        order: "desc",
-        limit: 50,
-      },
-      {},
-    );
-
-    const payload = parseResult(result) as { error?: string };
-    expect(result.isError).toBe(true);
-    expect(payload.error).toBe("INVALID_INPUT");
-  });
-
-  it("rejects a URL cursor on a multi-status sweep", async () => {
-    const { tools } = setupServer();
-
-    const result = await tools.searchConversations.handler(
-      {
-        cursor: "https://api.helpscout.net/v2/conversations?page=2",
-        status: ["active", "closed"],
-        sort: "createdAt",
-        order: "desc",
-        limit: 50,
-      },
-      {},
-    );
-
-    const payload = parseResult(result) as { error?: string };
-    expect(result.isError).toBe(true);
-    expect(payload.error).toBe("INVALID_INPUT");
-  });
-});
-
 describe("gatherReplyContext", () => {
   it("returns a brief with the latest customer message and resolved prior history", async () => {
     const { api, tools } = setupServer();
-    api.get.mockImplementation(async (endpoint: string, params?: Record<string, unknown>) => {
+    api.get.mockImplementation(async (endpoint: string) => {
       if (endpoint === "/conversations/100") {
         return {
           id: 100,
@@ -467,7 +199,10 @@ describe("gatherReplyContext", () => {
           },
         };
       }
-      if (endpoint === "/conversations" && params?.query === "customerIds:7") {
+      if (
+        endpoint ===
+        "https://api.helpscout.net/v3/conversations?contactId=7&status=all&sortField=createdAt&sortOrder=desc"
+      ) {
         return {
           _embedded: {
             conversations: [
@@ -701,10 +436,7 @@ describe("PII redaction in read tools", () => {
       page: { totalElements: 1 },
     });
 
-    const result = await tools.listCustomers.handler(
-      { page: 1, sortField: "createdAt", sortOrder: "desc" },
-      {},
-    );
+    const result = await tools.listCustomers.handler({}, {});
     const payload = parseResult(result) as {
       results: Array<{ firstName: string; lastName: string; primaryEmail: string }>;
     };
@@ -901,7 +633,13 @@ describe("createDraftConversation", () => {
         customer: { id: 7 },
         threads: [{ type: "reply", customer: { id: 7 }, text: "Just checking in!", draft: true }],
       },
-      { invalidate: ["/conversations"] },
+      {
+        invalidate: [
+          "/conversations",
+          "https://api.helpscout.net/v3/conversations",
+          "https://api.helpscout.net/v3/conversations/search",
+        ],
+      },
     );
     const payload = parseResult(result) as {
       success: boolean;
@@ -949,7 +687,13 @@ describe("createDraftConversation", () => {
         ],
         tags: ["vip"],
       },
-      { invalidate: ["/conversations"] },
+      {
+        invalidate: [
+          "/conversations",
+          "https://api.helpscout.net/v3/conversations",
+          "https://api.helpscout.net/v3/conversations/search",
+        ],
+      },
     );
   });
 
@@ -1010,7 +754,13 @@ describe("createDraftConversation", () => {
           }),
         ],
       }),
-      { invalidate: ["/conversations"] },
+      {
+        invalidate: [
+          "/conversations",
+          "https://api.helpscout.net/v3/conversations",
+          "https://api.helpscout.net/v3/conversations/search",
+        ],
+      },
     );
   });
 
@@ -1038,7 +788,13 @@ describe("createDraftConversation", () => {
           }),
         ],
       }),
-      { invalidate: ["/conversations"] },
+      {
+        invalidate: [
+          "/conversations",
+          "https://api.helpscout.net/v3/conversations",
+          "https://api.helpscout.net/v3/conversations/search",
+        ],
+      },
     );
     const payload = parseResult(result) as { success: boolean };
     expect(payload.success).toBe(true);
@@ -1079,919 +835,325 @@ describe("error handling", () => {
   });
 });
 
-describe("searchConversations merged filters", () => {
-  const emptyPage = { _embedded: { conversations: [] }, page: { totalElements: 0 } };
 
-  function paramsOf(api: ReturnType<typeof fakeApi>, call = 0): Record<string, unknown> {
-    return api.get.mock.calls[call][1] as Record<string, unknown>;
-  }
+// ── v3 list/search endpoints ───────────────────────────────────────────────
 
-  it("compiles contentTerms into body query syntax", async () => {
-    const { api, tools } = setupServer();
-    api.get.mockResolvedValue(emptyPage);
+const SEARCH_DEFAULTS = { limit: 50, sort: "createdAt", order: "desc" } as const;
 
-    await tools.searchConversations.handler(
-      { contentTerms: ["refund"], status: "all", limit: 50, sort: "createdAt", order: "desc" },
-      {},
-    );
+/** The URL of the n-th api.get call, parsed. Conversation pages are fetched by absolute href. */
+function requestedUrl(api: ReturnType<typeof fakeApi>, n = 0): URL {
+  return new URL(api.get.mock.calls[n][0] as string);
+}
 
-    expect(paramsOf(api).query).toBe('(body:"refund")');
+function conversationPage(ids: number[], next?: string) {
+  return {
+    _embedded: {
+      conversations: ids.map((id) => ({ id, createdAt: "2026-01-01T00:00:00Z" })),
+    },
+    _links: next ? { next: { href: next } } : {},
+  };
+}
+
+describe("SearchConversationsShape", () => {
+  const schema = z.object(SearchConversationsShape);
+
+  it("accepts a status array and rejects an empty one", () => {
+    expect(schema.safeParse({ status: ["active", "closed"] }).success).toBe(true);
+    expect(schema.safeParse({ status: [] }).success).toBe(false);
   });
 
-  it("searches both subject and body for searchTerms", async () => {
-    const { api, tools } = setupServer();
-    api.get.mockResolvedValue(emptyPage);
-
-    await tools.searchConversations.handler(
-      { searchTerms: ["refund"], status: "all", limit: 50, sort: "createdAt", order: "desc" },
-      {},
-    );
-
-    expect(paramsOf(api).query).toBe('(body:"refund" OR subject:"refund")');
+  it("accepts only the sort fields v3 supports", () => {
+    expect(schema.safeParse({ sort: "waitingSince" }).success).toBe(true);
+    expect(schema.safeParse({ sort: "customerEmail" }).success).toBe(false);
   });
 
-  it("ANDs a raw query with compiled convenience filters", async () => {
-    const { api, tools } = setupServer();
-    api.get.mockResolvedValue(emptyPage);
-
-    await tools.searchConversations.handler(
-      {
-        query: 'tag:"vip"',
-        subjectTerms: ["invoice"],
-        status: "all",
-        limit: 50,
-        sort: "createdAt",
-        order: "desc",
-      },
-      {},
-    );
-
-    expect(paramsOf(api).query).toBe('(tag:"vip") AND (subject:"invoice")');
+  it("requires a numeric inboxId", () => {
+    expect(schema.safeParse({ inboxId: "123" }).success).toBe(true);
+    expect(schema.safeParse({ inboxId: "123 OR status:spam" }).success).toBe(false);
   });
+});
 
-  it("passes a single tag as the native tag parameter", async () => {
+describe("searchConversations on v3", () => {
+  it("lists active+pending in one v3 request by default", async () => {
     const { api, tools } = setupServer();
-    api.get.mockResolvedValue(emptyPage);
+    api.get.mockResolvedValue(conversationPage([1, 2]));
 
-    await tools.searchConversations.handler(
-      { tags: ["urgent"], status: "all", limit: 50, sort: "createdAt", order: "desc" },
-      {},
-    );
-
-    expect(paramsOf(api).tag).toBe("urgent");
-    expect(paramsOf(api).query).toBeUndefined();
-  });
-
-  it("compiles multiple tags into query syntax instead", async () => {
-    const { api, tools } = setupServer();
-    api.get.mockResolvedValue(emptyPage);
-
-    await tools.searchConversations.handler(
-      { tags: ["urgent", "vip"], status: "all", limit: 50, sort: "createdAt", order: "desc" },
-      {},
-    );
-
-    expect(paramsOf(api).tag).toBeUndefined();
-    expect(paramsOf(api).query).toBe('(tag:"urgent" OR tag:"vip")');
-  });
-
-  it("passes structural filters as native request parameters", async () => {
-    const { api, tools } = setupServer();
-    api.get.mockResolvedValue(emptyPage);
-
-    await tools.searchConversations.handler(
-      {
-        assignedTo: 7,
-        folderId: 3,
-        conversationNumber: 12345,
-        modifiedSince: "2026-01-01T00:00:00Z",
-        status: "all",
-        limit: 50,
-        sort: "createdAt",
-        order: "desc",
-      },
-      {},
-    );
-
-    const params = paramsOf(api);
-    expect(params.assigned_to).toBe(7);
-    expect(params.folder).toBe(3);
-    expect(params.number).toBe(12345);
-    expect(params.modifiedSince).toBe("2026-01-01T00:00:00Z");
-  });
-
-  it("sweeps every status in a status array and merges the results", async () => {
-    const { api, tools } = setupServer();
-    api.get.mockResolvedValue(emptyPage);
-
-    const result = await tools.searchConversations.handler(
-      {
-        contentTerms: ["bug"],
-        status: ["active", "pending", "closed"],
-        limit: 50,
-        sort: "createdAt",
-        order: "desc",
-      },
-      {},
-    );
-
-    const queried = api.get.mock.calls
-      .map((c) => (c[1] as { status?: string } | undefined)?.status)
-      .filter((s): s is string => typeof s === "string");
-    expect(queried.sort()).toEqual(["active", "closed", "pending"]);
-
-    const payload = parseResult(result) as { searchInfo: { statusesSearched: string[] } };
-    expect(payload.searchInfo.statusesSearched.sort()).toEqual([
-      "active",
-      "closed",
-      "pending",
-    ]);
-  });
-
-  it("issues one native request for status:\"all\"", async () => {
-    const { api, tools } = setupServer();
-    api.get.mockResolvedValue(emptyPage);
-
-    await tools.searchConversations.handler(
-      { status: "all", limit: 50, sort: "createdAt", order: "desc" },
-      {},
-    );
+    const result = await tools.searchConversations.handler(SEARCH_DEFAULTS, {});
+    const payload = parseResult(result) as {
+      results: Array<{ id: number }>;
+      pagination: { returned: number; hasMore: boolean };
+      nextCursor?: string;
+      searchInfo: { endpoint: string; statusesSearched: string[] };
+    };
 
     expect(api.get).toHaveBeenCalledTimes(1);
-    expect(paramsOf(api).status).toBe("all");
+    const url = requestedUrl(api);
+    expect(url.origin + url.pathname).toBe("https://api.helpscout.net/v3/conversations");
+    expect(url.searchParams.get("status")).toBe("active,pending");
+    expect(url.searchParams.has("page")).toBe(false);
+    expect(url.searchParams.has("mailbox")).toBe(false);
+    expect(payload.results.map((c) => c.id)).toEqual([1, 2]);
+    expect(payload.pagination).toEqual({ returned: 2, hasMore: false });
+    expect(payload.nextCursor).toBeUndefined();
+    expect(payload.searchInfo.endpoint).toBe("list");
+    expect(payload.searchInfo.statusesSearched).toEqual(["active", "pending"]);
   });
 
-  it("echoes the structural filters it applied", async () => {
+  it("searches every status for a bare conversationNumber lookup", async () => {
     const { api, tools } = setupServer();
-    api.get.mockResolvedValue(emptyPage);
+    api.get.mockResolvedValue(conversationPage([1]));
+
+    await tools.searchConversations.handler({ ...SEARCH_DEFAULTS, conversationNumber: 42 }, {});
+    const url = requestedUrl(api);
+    expect(url.searchParams.get("status")).toBe("all");
+    expect(url.searchParams.get("number")).toBe("42");
+  });
+
+  it("sends keyword searches to v3 Search with the filters compiled into the query", async () => {
+    const { api, tools } = setupServer();
+    api.get.mockResolvedValue(conversationPage([]));
 
     const result = await tools.searchConversations.handler(
-      { conversationNumber: 999, status: "all", limit: 50, sort: "createdAt", order: "desc" },
+      { ...SEARCH_DEFAULTS, searchTerms: ["refund"], inboxId: "5", status: "closed" },
       {},
     );
+    const payload = parseResult(result) as { searchInfo: { endpoint: string; query: string } };
 
-    const payload = parseResult(result) as {
-      searchInfo: { filtersApplied?: { conversationNumber?: number } };
-    };
-    expect(payload.searchInfo.filtersApplied?.conversationNumber).toBe(999);
+    const url = requestedUrl(api);
+    expect(url.origin + url.pathname).toBe("https://api.helpscout.net/v3/conversations/search");
+    expect(url.searchParams.get("query")).toBe(
+      '(body:"refund" OR subject:"refund") AND inboxId:5 AND status:closed',
+    );
+    expect(url.searchParams.has("status")).toBe(false);
+    expect(payload.searchInfo).toMatchObject({ endpoint: "search" });
   });
 
-  it("accepts the widened sort enum", async () => {
+  it.each([
+    ["folderId", { folderId: 3 }, /folder/],
+    ["emailDomain", { emailDomain: "acme.com" }, /whole email addresses/],
+  ])("rejects the retired %s filter instead of silently widening", async (_f, extra, msg) => {
     const { api, tools } = setupServer();
-    api.get.mockResolvedValue(emptyPage);
-
-    await tools.searchConversations.handler(
-      { status: "all", limit: 50, sort: "waitingSince", order: "asc" },
-      {},
-    );
-
-    expect(paramsOf(api).sortField).toBe("waitingSince");
-    expect(paramsOf(api).sortOrder).toBe("asc");
-  });
-
-  it("rejects a page-URL cursor for a multi-status array", async () => {
-    const { api, tools } = setupServer();
-
-    const result = await tools.searchConversations.handler(
-      {
-        status: ["active", "closed"],
-        cursor: "https://api.helpscout.net/v2/conversations?page=2",
-        limit: 50,
-        sort: "createdAt",
-        order: "desc",
-      },
-      {},
-    );
-
-    const payload = parseResult(result) as { error?: string };
+    const result = await tools.searchConversations.handler({ ...SEARCH_DEFAULTS, ...extra }, {});
     expect(result.isError).toBe(true);
-    expect(payload.error).toBe("INVALID_INPUT");
+    const text = (result.content[0] as { text: string }).text;
+    expect(text).toContain("INVALID_INPUT");
+    expect(text).toMatch(msg);
+    expect(api.get).not.toHaveBeenCalled();
+  });
+
+  it("fills the limit across upstream pages and resumes mid-page with the cursor", async () => {
+    const { api, tools } = setupServer();
+    const page2 = "https://api.helpscout.net/v3/conversations?cursor=p2";
+    const first = Array.from({ length: 25 }, (_, i) => i + 1);
+    const second = Array.from({ length: 25 }, (_, i) => i + 26);
+    api.get.mockImplementation(async (href: string) =>
+      href === page2 ? conversationPage(second) : conversationPage(first, page2),
+    );
+
+    const r1 = parseResult(
+      await tools.searchConversations.handler({ ...SEARCH_DEFAULTS, limit: 30 }, {}),
+    ) as { results: Array<{ id: number }>; nextCursor: string; pagination: { hasMore: boolean } };
+    expect(r1.results.map((c) => c.id)).toEqual(Array.from({ length: 30 }, (_, i) => i + 1));
+    expect(r1.pagination.hasMore).toBe(true);
+
+    api.get.mockClear();
+    const r2 = parseResult(
+      await tools.searchConversations.handler(
+        { ...SEARCH_DEFAULTS, limit: 30, cursor: r1.nextCursor },
+        {},
+      ),
+    ) as { results: Array<{ id: number }>; nextCursor?: string; searchInfo: unknown };
+    expect(api.get).toHaveBeenCalledWith(page2);
+    expect(r2.results.map((c) => c.id)).toEqual(Array.from({ length: 20 }, (_, i) => i + 31));
+    expect(r2.nextCursor).toBeUndefined();
+    expect(r2.searchInfo).toEqual({ resumedFromCursor: true });
+  });
+
+  it.each([
+    ["an old page number", "2"],
+    ["a v2 page URL", "https://api.helpscout.net/v2/conversations?page=2"],
+    [
+      "a cursor pointing at another host (SSRF)",
+      encodeV3Cursor({ href: "https://evil.example/v3/conversations", skip: 0 }),
+    ],
+  ])("rejects %s as a cursor, without echoing it", async (_label, cursor) => {
+    const { api, tools } = setupServer();
+    const result = await tools.searchConversations.handler({ ...SEARCH_DEFAULTS, cursor }, {});
+    expect(result.isError).toBe(true);
+    const text = (result.content[0] as { text: string }).text;
+    expect(text).toContain("INVALID_INPUT");
+    if (cursor.length > 8) expect(text).not.toContain(cursor);
     expect(api.get).not.toHaveBeenCalled();
   });
 });
 
-describe("searchConversations conversationNumber lookup", () => {
-  const emptyPage = { _embedded: { conversations: [] }, page: { totalElements: 0 } };
-
-  function queriedStatuses(api: ReturnType<typeof fakeApi>): string[] {
-    return api.get.mock.calls
-      .map((c) => (c[1] as { status?: string } | undefined)?.status)
-      .filter((s): s is string => typeof s === "string");
-  }
-
-  it("searches every status when only a conversationNumber is given", async () => {
-    const { api, tools } = setupServer();
-    api.get.mockResolvedValue(emptyPage);
-
-    await tools.searchConversations.handler(
-      { conversationNumber: 12345, limit: 50, sort: "createdAt", order: "desc" },
-      {},
-    );
-
-    expect(api.get).toHaveBeenCalledTimes(1);
-    expect(queriedStatuses(api)).toEqual(["all"]);
+describe("customer tools on v3", () => {
+  const customerPage = (next?: string) => ({
+    _embedded: { customers: [{ id: 7, firstName: "Ada" }] },
+    _links: next ? { next: { href: next } } : {},
   });
 
-  it("lets an explicit status win over the conversationNumber default", async () => {
+  it("listCustomers uses v3 List Customers and returns an opaque cursor to the next page", async () => {
     const { api, tools } = setupServer();
-    api.get.mockResolvedValue(emptyPage);
+    const next = "https://api.helpscout.net/v3/customers?firstName=Ada&cursor=abc";
+    api.get.mockResolvedValueOnce(customerPage(next)).mockResolvedValueOnce(customerPage());
 
-    await tools.searchConversations.handler(
-      {
-        conversationNumber: 12345,
-        status: "active",
-        limit: 50,
-        sort: "createdAt",
-        order: "desc",
-      },
-      {},
-    );
-
-    expect(api.get).toHaveBeenCalledTimes(1);
-    expect(queriedStatuses(api)).toEqual(["active"]);
-  });
-
-  it("leaves the active+pending default alone for searches without a conversationNumber", async () => {
-    const { api, tools } = setupServer();
-    api.get.mockResolvedValue(emptyPage);
-
-    await tools.searchConversations.handler(
-      { searchTerms: ["refund"], limit: 50, sort: "createdAt", order: "desc" },
-      {},
-    );
-
-    expect(queriedStatuses(api).sort()).toEqual(["active", "pending"]);
-    expect(queriedStatuses(api)).not.toContain("all");
-    expect(queriedStatuses(api)).not.toContain("closed");
-  });
-});
-
-describe("searchConversations merged ordering", () => {
-  function pageOf(conversations: Array<Record<string, unknown>>) {
-    return {
-      _embedded: { conversations },
-      page: { totalElements: conversations.length },
+    const p1 = parseResult(await tools.listCustomers.handler({ firstName: "Ada" }, {})) as {
+      nextCursor?: string;
+      returnedCount: number;
     };
-  }
-
-  it("orders the merged window by the requested sort field and direction", async () => {
-    const { api, tools } = setupServer();
-    api.get
-      .mockResolvedValueOnce(pageOf([{ id: 1, number: 30, createdAt: "2026-01-03T00:00:00Z" }]))
-      .mockResolvedValueOnce(
-        pageOf([
-          { id: 2, number: 10, createdAt: "2026-01-01T00:00:00Z" },
-          { id: 3, number: 20, createdAt: "2026-01-02T00:00:00Z" },
-        ]),
-      );
-
-    const result = await tools.searchConversations.handler(
-      { status: ["active", "pending"], limit: 50, sort: "number", order: "asc" },
-      {},
+    expect(api.get).toHaveBeenCalledWith(
+      "https://api.helpscout.net/v3/customers",
+      expect.objectContaining({ firstName: "Ada" }),
     );
+    expect(p1.returnedCount).toBe(1);
+    expect(p1.nextCursor).toBe(encodeV3Cursor({ href: next, skip: 0 }));
 
-    const payload = parseResult(result) as { results: Array<{ number: number }> };
-    expect(payload.results.map((r) => r.number)).toEqual([10, 20, 30]);
-  });
-
-  it("still returns createdAt desc for the default merged search", async () => {
-    const { api, tools } = setupServer();
-    api.get
-      .mockResolvedValueOnce(pageOf([{ id: 1, number: 30, createdAt: "2026-01-01T00:00:00Z" }]))
-      .mockResolvedValueOnce(
-        pageOf([
-          { id: 2, number: 10, createdAt: "2026-01-03T00:00:00Z" },
-          { id: 3, number: 20, createdAt: "2026-01-02T00:00:00Z" },
-        ]),
-      );
-
-    const result = await tools.searchConversations.handler(
-      { limit: 50, sort: "createdAt", order: "desc" },
-      {},
-    );
-
-    const payload = parseResult(result) as { results: Array<{ id: number }> };
-    expect(payload.results.map((r) => r.id)).toEqual([2, 3, 1]);
-  });
-
-  it("orders the merged window by customerWaitingSince when the payload carries it", async () => {
-    const { api, tools } = setupServer();
-    api.get
-      .mockResolvedValueOnce(
-        pageOf([{ id: 1, customerWaitingSince: { time: "2026-01-05T00:00:00Z" } }]),
-      )
-      .mockResolvedValueOnce(
-        pageOf([
-          { id: 2, customerWaitingSince: { time: "2026-01-01T00:00:00Z" } },
-          { id: 3, customerWaitingSince: { time: "2026-01-03T00:00:00Z" } },
-        ]),
-      );
-
-    const result = await tools.searchConversations.handler(
-      { status: ["active", "pending"], limit: 50, sort: "waitingSince", order: "asc" },
-      {},
-    );
-
-    const payload = parseResult(result) as { results: Array<{ id: number }> };
-    expect(payload.results.map((r) => r.id)).toEqual([2, 3, 1]);
-  });
-
-  // The three readers below take their values off the shape Help Scout
-  // actually sends — a top-level `mailboxId` and `primaryCustomer`
-  // `{first, last, email}` — not the `mailbox`/`customer` objects our
-  // Conversation interface models, which no live payload carries. Each
-  // fixture here deliberately omits the modelled spelling, so a reader that
-  // only looked there would find every value missing, separate nothing, and
-  // leave the interleaved [1, 2, 3] order in place.
-  it("orders the merged window by primaryCustomer.email, the live payload field", async () => {
-    const { api, tools } = setupServer();
-    api.get
-      .mockResolvedValueOnce(pageOf([{ id: 1, primaryCustomer: { email: "carol@acme.com" } }]))
-      .mockResolvedValueOnce(
-        pageOf([
-          { id: 2, primaryCustomer: { email: "alice@acme.com" } },
-          { id: 3, primaryCustomer: { email: "bob@acme.com" } },
-        ]),
-      );
-
-    const result = await tools.searchConversations.handler(
-      { status: ["active", "pending"], limit: 50, sort: "customerEmail", order: "asc" },
-      {},
-    );
-
-    const payload = parseResult(result) as { results: Array<{ id: number }> };
-    expect(payload.results.map((r) => r.id)).toEqual([2, 3, 1]);
-  });
-
-  it("orders the merged window by primaryCustomer first/last, the live payload fields", async () => {
-    const { api, tools } = setupServer();
-    api.get
-      .mockResolvedValueOnce(pageOf([{ id: 1, primaryCustomer: { first: "Carol", last: "Ng" } }]))
-      .mockResolvedValueOnce(
-        pageOf([
-          { id: 2, primaryCustomer: { first: "Alice", last: "Ng" } },
-          { id: 3, primaryCustomer: { first: "Bob", last: "Ng" } },
-        ]),
-      );
-
-    const result = await tools.searchConversations.handler(
-      { status: ["active", "pending"], limit: 50, sort: "customerName", order: "asc" },
-      {},
-    );
-
-    const payload = parseResult(result) as { results: Array<{ id: number }> };
-    expect(payload.results.map((r) => r.id)).toEqual([2, 3, 1]);
-  });
-
-  it("orders the merged window by the top-level mailboxId, the live payload field", async () => {
-    const { api, tools } = setupServer();
-    api.get
-      .mockResolvedValueOnce(pageOf([{ id: 1, mailboxId: 30 }]))
-      .mockResolvedValueOnce(pageOf([{ id: 2, mailboxId: 10 }, { id: 3, mailboxId: 20 }]));
-
-    const result = await tools.searchConversations.handler(
-      { status: ["active", "pending"], limit: 50, sort: "mailboxId", order: "asc" },
-      {},
-    );
-
-    const payload = parseResult(result) as { results: Array<{ id: number }> };
-    expect(payload.results.map((r) => r.id)).toEqual([2, 3, 1]);
-  });
-
-  it("still reads the modelled mailbox/customer spelling when a payload uses it", async () => {
-    const { api, tools } = setupServer();
-    api.get
-      .mockResolvedValueOnce(pageOf([{ id: 1, customer: { email: "carol@acme.com" } }]))
-      .mockResolvedValueOnce(
-        pageOf([
-          { id: 2, customer: { email: "alice@acme.com" } },
-          { id: 3, customer: { email: "bob@acme.com" } },
-        ]),
-      );
-
-    const result = await tools.searchConversations.handler(
-      { status: ["active", "pending"], limit: 50, sort: "customerEmail", order: "asc" },
-      {},
-    );
-
-    const payload = parseResult(result) as { results: Array<{ id: number }> };
-    expect(payload.results.map((r) => r.id)).toEqual([2, 3, 1]);
-  });
-
-  it("interleaves the per-status windows when the payload omits the sort field", async () => {
-    const { api, tools } = setupServer();
-    // The documented Mailbox API conversation response has no top-level
-    // `waitingSince` — it carries `customerWaitingSince` instead — so a real
-    // payload can leave the comparator with nothing to separate. When that
-    // happens the merged window must still give every status a share of
-    // `limit`: concatenating would let "active" consume all four slots.
-    api.get
-      .mockResolvedValueOnce(
-        pageOf([
-          { id: 1, status: "active", createdAt: "2026-01-01T00:00:00Z" },
-          { id: 2, status: "active", createdAt: "2026-01-02T00:00:00Z" },
-          { id: 3, status: "active", createdAt: "2026-01-03T00:00:00Z" },
-        ]),
-      )
-      .mockResolvedValueOnce(
-        pageOf([
-          { id: 11, status: "pending", createdAt: "2026-01-04T00:00:00Z" },
-          { id: 12, status: "pending", createdAt: "2026-01-05T00:00:00Z" },
-          { id: 13, status: "pending", createdAt: "2026-01-06T00:00:00Z" },
-        ]),
-      );
-
-    const result = await tools.searchConversations.handler(
-      { limit: 4, sort: "waitingSince", order: "desc" },
-      {},
-    );
-
-    const payload = parseResult(result) as {
-      results: Array<{ id: number; status: string }>;
-    };
-    expect(payload.results.map((r) => r.id)).toEqual([1, 11, 2, 12]);
-    expect(payload.results.filter((r) => r.status === "pending")).toHaveLength(2);
-  });
-
-  it("sorts rows missing the sort value last, in interleaved order", async () => {
-    const { api, tools } = setupServer();
-    api.get
-      .mockResolvedValueOnce(
-        pageOf([
-          { id: 1, status: "active" },
-          { id: 2, status: "active" },
-        ]),
-      )
-      .mockResolvedValueOnce(
-        pageOf([
-          { id: 11, status: "pending", customerWaitingSince: { time: "2026-01-09T00:00:00Z" } },
-          { id: 12, status: "pending" },
-        ]),
-      );
-
-    const result = await tools.searchConversations.handler(
-      { status: ["active", "pending"], limit: 50, sort: "waitingSince", order: "desc" },
-      {},
-    );
-
-    // 11 is the only row with a waiting timestamp, so it leads; the rest keep
-    // their interleaved order ([1, 11, 2, 12] with 11 lifted out).
-    const payload = parseResult(result) as { results: Array<{ id: number }> };
-    expect(payload.results.map((r) => r.id)).toEqual([11, 1, 2, 12]);
-  });
-});
-
-describe("searchConversations createdBefore filtering", () => {
-  function pageOf(conversations: Array<Record<string, unknown>>, totalElements?: number) {
-    return {
-      _embedded: { conversations },
-      page: {
-        number: 0,
-        size: 50,
-        totalElements: totalElements ?? conversations.length,
-        totalPages: 1,
-      },
-    };
-  }
-
-  it("rebuilds single-status pagination so totalResults matches the returned rows", async () => {
-    const { api, tools } = setupServer();
-    api.get.mockResolvedValue(
-      pageOf([
-        { id: 1, number: 1, createdAt: "2026-01-01T00:00:00Z" },
-        { id: 2, number: 2, createdAt: "2026-01-05T00:00:00Z" },
-        { id: 3, number: 3, createdAt: "2026-03-01T00:00:00Z" },
-      ]),
-    );
-
-    const result = await tools.searchConversations.handler(
-      {
-        status: "closed",
-        createdBefore: "2026-02-01",
-        limit: 50,
-        sort: "createdAt",
-        order: "desc",
-      },
-      {},
-    );
-
-    const payload = parseResult(result) as {
-      results: Array<{ id: number }>;
-      pagination: { totalResults: number; totalAvailable: number; note: string };
-    };
-    expect(payload.results.map((r) => r.id)).toEqual([1, 2]);
-    expect(payload.pagination.totalResults).toBe(payload.results.length);
-    expect(payload.pagination.totalAvailable).toBe(3);
-    expect(payload.pagination.note).toMatch(/createdBefore/);
-  });
-
-  it("rebuilds merged multi-status pagination so totalResults matches the returned rows", async () => {
-    const { api, tools } = setupServer();
-    api.get
-      .mockResolvedValueOnce(
-        pageOf([
-          { id: 1, createdAt: "2026-01-01T00:00:00Z" },
-          { id: 2, createdAt: "2026-03-01T00:00:00Z" },
-        ]),
-      )
-      .mockResolvedValueOnce(
-        pageOf([
-          { id: 3, createdAt: "2026-01-02T00:00:00Z" },
-          { id: 4, createdAt: "2026-03-02T00:00:00Z" },
-        ]),
-      );
-
-    const result = await tools.searchConversations.handler(
-      {
-        status: ["active", "pending"],
-        createdBefore: "2026-02-01",
-        limit: 50,
-        sort: "createdAt",
-        order: "desc",
-      },
-      {},
-    );
-
-    const payload = parseResult(result) as {
-      results: Array<{ id: number }>;
-      pagination: {
-        totalResults: number;
-        totalAvailable: number;
-        totalByStatus: Record<string, number>;
-        note: string;
-      };
-    };
-    expect(payload.results.map((r) => r.id)).toEqual([3, 1]);
-    expect(payload.pagination.totalResults).toBe(payload.results.length);
-    // The pre-filter API totals survive the rebuild.
-    expect(payload.pagination.totalAvailable).toBe(4);
-    expect(payload.pagination.totalByStatus).toEqual({ active: 2, pending: 2 });
-    expect(payload.pagination.note).toMatch(/createdBefore/);
-  });
-
-  it("leaves the API page object in place when createdBefore removes nothing", async () => {
-    const { api, tools } = setupServer();
-    api.get.mockResolvedValue(pageOf([{ id: 1, createdAt: "2026-01-01T00:00:00Z" }]));
-
-    const result = await tools.searchConversations.handler(
-      {
-        status: "closed",
-        createdBefore: "2026-02-01",
-        limit: 50,
-        sort: "createdAt",
-        order: "desc",
-      },
-      {},
-    );
-
-    const payload = parseResult(result) as {
-      results: unknown[];
-      pagination: { totalElements: number };
-    };
-    expect(payload.results).toHaveLength(1);
-    expect(payload.pagination).toEqual({
-      number: 0,
-      size: 50,
-      totalElements: 1,
-      totalPages: 1,
-    });
-  });
-});
-
-describe("searchConversations merged multi-status pagination", () => {
-  // Help Scout's `page` block is 1-based; `totalPages` is what tells us
-  // whether a status has another upstream page behind the one we just read.
-  function pageOf(
-    conversations: Array<Record<string, unknown>>,
-    page: { number?: number; totalPages?: number; totalElements?: number } = {},
-  ) {
-    return {
-      _embedded: { conversations },
-      page: {
-        number: page.number ?? 1,
-        totalPages: page.totalPages ?? 1,
-        totalElements: page.totalElements ?? conversations.length,
-      },
-    };
-  }
-
-  function requestedPages(api: ReturnType<typeof fakeApi>): Array<[string, unknown]> {
-    return api.get.mock.calls.map((c) => {
-      const params = c[1] as { status?: string; page?: unknown };
-      return [params?.status ?? "", params?.page];
-    });
-  }
-
-  const at = (day: number) => `2026-01-${String(day).padStart(2, "0")}T00:00:00Z`;
-
-  it("returns the rows the truncated window left behind instead of skipping them", async () => {
-    const { api, tools } = setupServer();
-    // Four rows per status, a window of four: half the fetched rows fall
-    // outside the truncation on page one and must survive to page two.
-    api.get
-      .mockResolvedValueOnce(
-        pageOf([
-          { id: 1, createdAt: at(10) },
-          { id: 2, createdAt: at(9) },
-          { id: 3, createdAt: at(4) },
-          { id: 4, createdAt: at(3) },
-        ]),
-      )
-      .mockResolvedValueOnce(
-        pageOf([
-          { id: 5, createdAt: at(8) },
-          { id: 6, createdAt: at(7) },
-          { id: 7, createdAt: at(6) },
-          { id: 8, createdAt: at(5) },
-        ]),
-      );
-
-    const first = await tools.searchConversations.handler(
-      { status: ["active", "pending"], limit: 4, sort: "createdAt", order: "desc" },
-      {},
-    );
-    const page1 = parseResult(first) as {
-      results: Array<{ id: number }>;
+    // The cursor carries its filters: resending it without them still pages the same list.
+    const p2 = parseResult(await tools.listCustomers.handler({ cursor: p1.nextCursor }, {})) as {
       nextCursor?: string;
     };
-    expect(page1.results.map((r) => r.id)).toEqual([1, 2, 5, 6]);
-    expect(page1.nextCursor).toBeDefined();
-    // Two rows of each status were consumed, so each resumes mid-page.
-    expect(parseMergedCursor(page1.nextCursor as string)).toEqual({
-      size: 4,
-      positions: { active: { page: 1, skip: 2 }, pending: { page: 1, skip: 2 } },
-    });
-
-    api.get
-      .mockResolvedValueOnce(
-        pageOf([
-          { id: 1, createdAt: at(10) },
-          { id: 2, createdAt: at(9) },
-          { id: 3, createdAt: at(4) },
-          { id: 4, createdAt: at(3) },
-        ]),
-      )
-      .mockResolvedValueOnce(
-        pageOf([
-          { id: 5, createdAt: at(8) },
-          { id: 6, createdAt: at(7) },
-          { id: 7, createdAt: at(6) },
-          { id: 8, createdAt: at(5) },
-        ]),
-      );
-
-    const second = await tools.searchConversations.handler(
-      {
-        status: ["active", "pending"],
-        cursor: page1.nextCursor,
-        limit: 4,
-        sort: "createdAt",
-        order: "desc",
-      },
-      {},
-    );
-    const page2 = parseResult(second) as { results: Array<{ id: number }>; nextCursor?: string };
-    expect(page2.results.map((r) => r.id)).toEqual([7, 8, 3, 4]);
-    // Every row is reachable exactly once across the two pages.
-    const seen = [...page1.results, ...page2.results].map((r) => r.id).sort((a, b) => a - b);
-    expect(seen).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
-    // Both statuses are used up and have no further upstream page.
-    expect(page2.nextCursor).toBeUndefined();
+    expect(api.get).toHaveBeenLastCalledWith(next);
+    expect(p2.nextCursor).toBeUndefined();
   });
 
-  it("resumes each status at its own upstream page and offset", async () => {
+  it("searchCustomersByEmail resumes a search cursor on the search endpoint even without the query", async () => {
     const { api, tools } = setupServer();
-    // active is fully consumed and rolls to its next upstream page; pending
-    // gives up one row and stays put.
-    api.get
-      .mockResolvedValueOnce(
-        pageOf(
-          [
-            { id: 1, createdAt: at(10) },
-            { id: 2, createdAt: at(9) },
-            { id: 3, createdAt: at(8) },
-          ],
-          { totalPages: 2 },
-        ),
-      )
-      .mockResolvedValueOnce(
-        pageOf([
-          { id: 4, createdAt: at(2) },
-          { id: 5, createdAt: at(1) },
-        ]),
-      );
+    const next = `https://api.helpscout.net/v3/customers/search?query=${encodeURIComponent(
+      '(background:vip) AND email:"ada@example.com"',
+    )}&cursor=c2`;
+    api.get.mockResolvedValueOnce(customerPage(next)).mockResolvedValueOnce(customerPage());
 
-    const first = await tools.searchConversations.handler(
-      { status: ["active", "pending"], limit: 4, sort: "createdAt", order: "desc" },
+    const p1 = parseResult(
+      await tools.searchCustomersByEmail.handler(
+        { email: "ada@example.com", query: "background:vip" },
+        {},
+      ),
+    ) as { nextCursor: string };
+    await tools.searchCustomersByEmail.handler(
+      { email: "ada@example.com", cursor: p1.nextCursor },
       {},
     );
-    const page1 = parseResult(first) as { results: Array<{ id: number }>; nextCursor?: string };
-    expect(page1.results.map((r) => r.id)).toEqual([1, 2, 3, 4]);
-    expect(parseMergedCursor(page1.nextCursor as string)).toEqual({
-      size: 4,
-      positions: { active: { page: 2, skip: 0 }, pending: { page: 1, skip: 1 } },
-    });
-
-    api.get.mockResolvedValue(pageOf([]));
-    await tools.searchConversations.handler(
-      {
-        status: ["active", "pending"],
-        cursor: page1.nextCursor,
-        limit: 4,
-        sort: "createdAt",
-        order: "desc",
-      },
-      {},
-    );
-
-    expect(requestedPages(api).slice(2)).toEqual([
-      ["active", 2],
-      ["pending", 1],
-    ]);
+    expect(api.get).toHaveBeenLastCalledWith(next);
   });
 
-  it("stops emitting a cursor once every status is exhausted", async () => {
+  it("searchCustomersByEmail only resumes cursors it issued for the same lookup", async () => {
     const { api, tools } = setupServer();
-    api.get.mockResolvedValue(pageOf([{ id: 1, createdAt: at(1) }]));
+    const next = "https://api.helpscout.net/v3/customers?email=ada%40example.com&cursor=c2";
+    api.get.mockResolvedValue(customerPage(next));
 
-    const result = await tools.searchConversations.handler(
-      { status: ["active", "pending"], limit: 50, sort: "createdAt", order: "desc" },
+    const own = (
+      parseResult(
+        await tools.searchCustomersByEmail.handler({ email: "ada@example.com" }, {}),
+      ) as { nextCursor: string }
+    ).nextCursor;
+    const fromList = (
+      parseResult(
+        await tools.listCustomers.handler({ query: 'email:"ada@example.com" OR email:"b@x.com"' }, {}),
+      ) as { nextCursor: string }
+    ).nextCursor;
+    api.get.mockClear();
+
+    const ok = await tools.searchCustomersByEmail.handler(
+      { email: "ADA@example.com", cursor: own },
       {},
     );
+    expect(ok.isError).toBeFalsy();
 
-    expect((parseResult(result) as { nextCursor?: string }).nextCursor).toBeUndefined();
+    for (const [email, cursor] of [
+      ["bob@example.com", own],
+      ["ada@example.com", fromList],
+    ]) {
+      const bad = await tools.searchCustomersByEmail.handler({ email, cursor }, {});
+      expect(bad.isError).toBe(true);
+      const text = (bad.content[0] as { text: string }).text;
+      expect(text).toMatch(/different lookup/);
+      expect(text).not.toContain("@");
+    }
+    // And a scoped cursor can't be resumed by the unscoped tool either.
+    expect((await tools.listCustomers.handler({ cursor: own }, {})).isError).toBe(true);
+    expect(api.get).toHaveBeenCalledTimes(1);
   });
 
-  it("keeps emitting a cursor while any status still has an upstream page", async () => {
+  it("reports a customer next link outside v3 as an error, not as the last page", async () => {
     const { api, tools } = setupServer();
-    api.get
-      .mockResolvedValueOnce(pageOf([{ id: 1, createdAt: at(1) }], { totalPages: 3 }))
-      .mockResolvedValueOnce(pageOf([{ id: 2, createdAt: at(2) }]));
-
-    const result = await tools.searchConversations.handler(
-      { status: ["active", "pending"], limit: 50, sort: "createdAt", order: "desc" },
-      {},
-    );
-
-    const payload = parseResult(result) as { nextCursor?: string };
-    expect(parseMergedCursor(payload.nextCursor as string)).toEqual({
-      size: 50,
-      positions: { active: { page: 2, skip: 0 }, pending: { page: 1, skip: 1 } },
-    });
-  });
-
-  it("still accepts a plain page number on the merged path", async () => {
-    const { api, tools } = setupServer();
-    api.get.mockResolvedValue(pageOf([]));
-
-    await tools.searchConversations.handler(
-      { status: ["active", "pending"], cursor: "3", limit: 50, sort: "createdAt", order: "desc" },
-      {},
-    );
-
-    expect(requestedPages(api)).toEqual([
-      ["active", 3],
-      ["pending", 3],
-    ]);
-  });
-
-  it("holds a failed status at its incoming position so a retry resumes there", async () => {
-    const { api, tools } = setupServer();
-    api.get
-      .mockResolvedValueOnce(pageOf([{ id: 1, createdAt: at(1) }], { totalPages: 2 }))
-      .mockRejectedValueOnce(new HelpScoutApiError("UPSTREAM_ERROR", "upstream blew up"));
-
-    const result = await tools.searchConversations.handler(
-      { status: ["active", "pending"], limit: 50, sort: "createdAt", order: "desc" },
-      {},
-    );
-
-    const payload = parseResult(result) as {
-      nextCursor?: string;
-      pagination: { errors?: Array<{ status: string }> };
-    };
-    expect(payload.pagination.errors?.map((e) => e.status)).toEqual(["pending"]);
-    expect(parseMergedCursor(payload.nextCursor as string)).toEqual({
-      size: 50,
-      positions: { active: { page: 2, skip: 0 }, pending: { page: 1, skip: 0 } },
-    });
-  });
-
-  it("rejects a merged cursor on a single-status search", async () => {
-    const { api, tools } = setupServer();
-
-    const result = await tools.searchConversations.handler(
-      {
-        status: "active",
-        cursor: encodeMergedCursor({ size: 50, positions: { active: { page: 2, skip: 0 } } }),
-        limit: 50,
-        sort: "createdAt",
-        order: "desc",
-      },
-      {},
-    );
-
+    api.get.mockResolvedValue(customerPage("https://evil.example/v3/customers?cursor=x"));
+    const result = await tools.listCustomers.handler({}, {});
     expect(result.isError).toBe(true);
-    expect((parseResult(result) as { error?: string }).error).toBe("INVALID_INPUT");
+    expect((result.content[0] as { text: string }).text).toContain("UPSTREAM_ERROR");
+  });
+
+  it("searchCustomersByEmail requires a non-blank email", () => {
+    const schema = z.object(SearchCustomersByEmailShape);
+    expect(schema.safeParse({ email: "  ", query: "background:vip" }).success).toBe(false);
+    expect(schema.safeParse({ email: "a@b.com" }).success).toBe(true);
+  });
+
+  it("rejects a customer cursor that points at a conversation endpoint", async () => {
+    const { api, tools } = setupServer();
+    const cursor = encodeV3Cursor({ href: "https://api.helpscout.net/v3/conversations", skip: 0 });
+    const result = await tools.listCustomers.handler({ cursor }, {});
+    expect(result.isError).toBe(true);
     expect(api.get).not.toHaveBeenCalled();
   });
 
-  it("rejects a merged cursor replayed with a different limit", async () => {
+  it("listCustomers with a query uses v3 Search Customers", async () => {
     const { api, tools } = setupServer();
+    api.get.mockResolvedValue(customerPage());
 
-    // `{page, skip}` only locates a row relative to the page size that
-    // produced it: page 2 of 10 is rows 11-20, page 2 of 50 is rows 51-100.
-    // Honouring the cursor under the new limit would step clean over rows
-    // 11-50, so the mismatch is an input error rather than a silent skip.
-    const result = await tools.searchConversations.handler(
-      {
-        status: ["active", "pending"],
-        cursor: encodeMergedCursor({
-          size: 10,
-          positions: { active: { page: 2, skip: 0 }, pending: { page: 2, skip: 0 } },
-        }),
-        limit: 50,
-        sort: "createdAt",
-        order: "desc",
-      },
-      {},
-    );
+    await tools.listCustomers.handler({ query: "phone:5551234", lastName: "Byron" }, {});
+    expect(api.get).toHaveBeenCalledWith("https://api.helpscout.net/v3/customers/search", {
+      query: '(phone:5551234) AND lastName:"Byron"',
+    });
+  });
 
+  it("listCustomers rejects a v2 page number above 1 instead of restarting", async () => {
+    const { api, tools } = setupServer();
+    const result = await tools.listCustomers.handler({ page: 2 }, {});
     expect(result.isError).toBe(true);
-    const payload = parseResult(result) as { error?: string; message?: string };
-    expect(payload.error).toBe("INVALID_INPUT");
-    expect(payload.message).toContain("limit");
+    expect((result.content[0] as { text: string }).text).toMatch(/nextCursor/);
     expect(api.get).not.toHaveBeenCalled();
   });
 
-  it("rejects a merged cursor whose statuses are not the ones being searched", async () => {
+  it("listCustomers accepts the old default sort but rejects any other order", async () => {
     const { api, tools } = setupServer();
+    api.get.mockResolvedValue(customerPage());
+    const ok = await tools.listCustomers.handler({ sortField: "createdAt", sortOrder: "desc" }, {});
+    expect(ok.isError).toBeFalsy();
 
-    // Cursor minted for active+closed, replayed against the default
-    // active+pending sweep: `active` would resume, `pending` would restart at
-    // page 1, and `closed` would be dropped — one hybrid page that is neither
-    // the next page of the old search nor the first page of the new one.
-    const result = await tools.searchConversations.handler(
-      {
-        cursor: encodeMergedCursor({
-          size: 50,
-          positions: { active: { page: 2, skip: 0 }, closed: { page: 2, skip: 0 } },
-        }),
-        limit: 50,
-        sort: "createdAt",
-        order: "desc",
-      },
-      {},
-    );
+    const bad = await tools.listCustomers.handler({ sortField: "modifiedAt" }, {});
+    expect(bad.isError).toBe(true);
+    expect(api.get).toHaveBeenCalledTimes(1);
+  });
 
+  it("listCustomers rejects the retired mailbox filter", async () => {
+    const { api, tools } = setupServer();
+    const result = await tools.listCustomers.handler({ mailbox: 1 }, {});
     expect(result.isError).toBe(true);
-    const payload = parseResult(result) as { error?: string; message?: string };
-    expect(payload.error).toBe("INVALID_INPUT");
-    expect(payload.message).toContain("status");
     expect(api.get).not.toHaveBeenCalled();
   });
 
-  it("accepts a merged cursor whose statuses match in a different order", async () => {
+  it("searchCustomersByEmail sends a query to Search Customers, not the list endpoint", async () => {
     const { api, tools } = setupServer();
-    api.get.mockResolvedValue(pageOf([]));
+    api.get.mockResolvedValue(customerPage());
 
-    await tools.searchConversations.handler(
-      {
-        status: ["pending", "active"],
-        cursor: encodeMergedCursor({
-          size: 50,
-          positions: { active: { page: 4, skip: 0 }, pending: { page: 7, skip: 0 } },
-        }),
-        limit: 50,
-        sort: "createdAt",
-        order: "desc",
-      },
+    await tools.searchCustomersByEmail.handler(
+      { email: "ada@example.com", query: "background:vip" },
       {},
     );
-
-    // Same set, so each status still resumes at its own recorded page.
-    expect(requestedPages(api)).toEqual([
-      ["pending", 7],
-      ["active", 4],
-    ]);
+    expect(api.get).toHaveBeenCalledWith("https://api.helpscout.net/v3/customers/search", {
+      query: '(background:vip) AND email:"ada@example.com"',
+    });
   });
 
-  it("rejects a malformed merged cursor", async () => {
+  it("searchCustomersByEmail without a query stays on List Customers", async () => {
     const { api, tools } = setupServer();
+    api.get.mockResolvedValue(customerPage());
 
-    const result = await tools.searchConversations.handler(
-      {
-        status: ["active", "pending"],
-        cursor: `${MERGED_CURSOR_PREFIX}garbage`,
-        limit: 50,
-        sort: "createdAt",
-        order: "desc",
-      },
-      {},
+    await tools.searchCustomersByEmail.handler({ email: "ada@example.com" }, {});
+    expect(api.get).toHaveBeenCalledWith(
+      "https://api.helpscout.net/v3/customers",
+      expect.objectContaining({ email: "ada@example.com" }),
     );
-
-    expect(result.isError).toBe(true);
-    expect((parseResult(result) as { error?: string }).error).toBe("INVALID_INPUT");
-    expect(api.get).not.toHaveBeenCalled();
   });
 });
