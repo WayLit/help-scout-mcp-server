@@ -170,6 +170,9 @@ export function buildConversationSearchQuery(
   if (input.modifiedSince) {
     parts.push(`modifiedAt:[${toUtcTimestamp(input.modifiedSince, "modifiedSince")} TO *]`);
   }
+  // A raw query standing alone needs no parentheses, and they would count
+  // toward the 500-character limit.
+  if (parts.length === 1 && input.query) return input.query;
   return parts.join(" AND ");
 }
 

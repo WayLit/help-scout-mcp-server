@@ -26,7 +26,7 @@ import {
 } from "./helpscout-api";
 import { CONVERSATION_CURSOR_PATHS, V3_CONVERSATIONS_URL } from "./conversation-query";
 import { collectV3Pages, encodeV3Cursor, parseV3Cursor } from "./v3-paging";
-import { redactThreads } from "./redaction";
+import { redactConversationList, redactThreads } from "./redaction";
 
 interface Inbox {
   id: number;
@@ -140,7 +140,9 @@ export function registerResources(server: McpServer, api: HelpScoutAPI): void {
       maxPages: 2,
     });
     return jsonResource(uri.href, {
-      conversations: items,
+      // Redacted like searchConversations' results: this resource accepts
+      // that tool's cursors, so it must not be a way around its redaction.
+      conversations: await redactConversationList(items),
       nextCursor: next ? encodeV3Cursor(next) : undefined,
     });
   };

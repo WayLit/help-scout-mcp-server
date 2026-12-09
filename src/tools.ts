@@ -796,6 +796,17 @@ export function registerTools(server: McpServer, api: HelpScoutAPI): void {
             "`page` is no longer supported: pass the previous response's nextCursor as cursor.",
           );
         }
+        // v3 always returns newest-created first. The old defaults still
+        // pass; any other order would silently come back different.
+        if (
+          (input.sortField !== undefined && input.sortField !== "createdAt") ||
+          (input.sortOrder !== undefined && input.sortOrder !== "desc")
+        ) {
+          throw new HelpScoutApiError(
+            "INVALID_INPUT",
+            "Help Scout's v3 API always returns customers newest-created first; sortField/sortOrder can't change that. Filter with modifiedSince or createdSince instead.",
+          );
+        }
         const { url, params } = planCustomerRequest(input);
         const response = await api.get<V3PageResponse<Customer>>(url, params);
         const customers = response._embedded?.customers || [];

@@ -19,7 +19,7 @@ export const SearchConversationsShape = {
     .string()
     .optional()
     .describe(
-      'Raw Help Scout v3 search syntax, e.g. body:"refund" AND inbox:"Support". v3 field names: subject, body, email, contactId, tag, inboxId, assignedId, status, number, createdAt, modifiedAt. Other filters are AND-ed onto it.',
+      'Raw Help Scout v3 search syntax, e.g. body:"refund" AND inboxId:5 (fields include contactId, tag, assignedId, status). Other filters are AND-ed on.',
     ),
 
   // Content search
@@ -43,7 +43,7 @@ export const SearchConversationsShape = {
     .string()
     .optional()
     .describe("Match conversations with a customer at this exact email address."),
-  emailDomain: z.string().optional().describe("No longer supported by Help Scout; returns an error."),
+  emailDomain: z.string().optional().describe("Unsupported; errors."),
   customerIds: z
     .array(z.number().int().min(0))
     .max(100)
@@ -52,7 +52,7 @@ export const SearchConversationsShape = {
 
   // Structural
   assignedTo: z.number().int().min(-1).optional().describe("Assignee user ID (-1 for unassigned)."),
-  folderId: z.number().int().optional().describe("No longer supported by Help Scout; returns an error."),
+  folderId: z.number().int().optional().describe("Unsupported; errors."),
   conversationNumber: z
     .number()
     .int()
@@ -83,7 +83,7 @@ export const SearchConversationsShape = {
     .string()
     .optional()
     .describe(
-      "Pass a previous response's nextCursor back unchanged for the next page. The cursor carries the search's filters and sort; other filter inputs are ignored while paging.",
+      "A previous response's nextCursor, unchanged. It carries the search's filters; others are ignored while paging.",
     ),
   sort: z.enum(["createdAt", "modifiedAt", "number", "waitingSince"]).default("createdAt"),
   order: z.enum(["asc", "desc"]).default("desc"),
@@ -191,23 +191,26 @@ export const GetCustomerShape = {
 };
 
 export const ListCustomersShape = {
-  firstName: z.string().optional().describe("Whole first name, case-insensitive."),
-  lastName: z.string().optional().describe("Whole last name, case-insensitive."),
-  email: z.string().optional().describe("One whole email address, case-insensitive."),
+  firstName: z.string().optional(),
+  lastName: z.string().optional(),
+  email: z.string().optional(),
   query: z
     .string()
     .optional()
     .describe(
-      'Help Scout v3 customer search syntax, e.g. email:"john@example.com" OR phone:5551234. Fields: firstName, lastName, email, phone, background, createdAt, modifiedAt; AND/OR only.',
+      'v3 search syntax, e.g. email:"a@b.com" OR phone:5551234 (AND/OR only).',
     ),
-  mailbox: z.number().optional().describe("No longer supported by Help Scout; returns an error."),
+  mailbox: z.number().optional().describe("Unsupported; errors."),
   modifiedSince: z.string().optional(),
   createdSince: z.string().optional(),
-  page: z.number().optional().describe("Replaced by cursor; a page above 1 returns an error."),
+  // Retired by v3; kept so a non-default value errors instead of being stripped.
+  page: z.number().optional(),
+  sortField: z.string().optional(),
+  sortOrder: z.string().optional(),
   cursor: z
     .string()
     .optional()
-    .describe("A previous response's nextCursor. Pass the same filters with it."),
+    .describe("Previous nextCursor; resend the same filters."),
 };
 
 export const SearchCustomersByEmailShape = {

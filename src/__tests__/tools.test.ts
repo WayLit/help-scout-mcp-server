@@ -1028,6 +1028,17 @@ describe("customer tools on v3", () => {
     expect(api.get).not.toHaveBeenCalled();
   });
 
+  it("listCustomers accepts the old default sort but rejects any other order", async () => {
+    const { api, tools } = setupServer();
+    api.get.mockResolvedValue(customerPage());
+    const ok = await tools.listCustomers.handler({ sortField: "createdAt", sortOrder: "desc" }, {});
+    expect(ok.isError).toBeFalsy();
+
+    const bad = await tools.listCustomers.handler({ sortField: "modifiedAt" }, {});
+    expect(bad.isError).toBe(true);
+    expect(api.get).toHaveBeenCalledTimes(1);
+  });
+
   it("listCustomers rejects the retired mailbox filter", async () => {
     const { api, tools } = setupServer();
     const result = await tools.listCustomers.handler({ mailbox: 1 }, {});

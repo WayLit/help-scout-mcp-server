@@ -185,6 +185,11 @@ describe("planConversationRequest — Search Conversations", () => {
     expect(plan.query).toBe('(body:"a" OR body:"b") AND status:active');
   });
 
+  it("sends a raw query alone unwrapped, keeping the full 500-character budget", () => {
+    const query = "x".repeat(500);
+    expect(planConversationRequest({ ...base, query, status: "all" }).query).toBe(query);
+  });
+
   it("keeps field-specific term groups separate, so they AND", () => {
     const query = buildConversationSearchQuery(
       { ...base, contentTerms: ["a", "b"], subjectTerms: ["c"] },
