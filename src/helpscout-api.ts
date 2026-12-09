@@ -24,6 +24,9 @@ const HELPSCOUT_API_BASE = "https://api.helpscout.net/v2";
  */
 export const HELPSCOUT_API_V3_BASE = "https://api.helpscout.net/v3";
 
+/** Cache entries listed per round trip when invalidating (DO delete takes ≤128 keys). */
+const INVALIDATION_BATCH = 128;
+
 /** Longer cache keys are hashed; Durable Object storage caps keys at 2 KiB. */
 const MAX_PLAIN_CACHE_KEY_BYTES = 1024;
 
@@ -260,14 +263,17 @@ export class HelpScoutAPI {
    * so their plain keys are matched by the `endpoint?` prefix as well.
    */
   private async invalidateEndpointCache(endpoint: string): Promise<void> {
-    const lists = await Promise.all(
-      [`cache:GET:${endpoint}:`, `cache:GET:${endpoint}?`].map((prefix) =>
-        this.storage.list({ prefix }),
-      ),
-    );
-    const keys = lists.flatMap((l) => [...l.keys()]);
-    if (keys.length === 0) return;
-    await this.storage.delete(keys);
+    for (const prefix of [`cache:GET:${endpoint}:`, `cache:GET:${endpoint}?`]) {
+      // In batches: list() returns values too, and entries linger until their
+      // exact key is read, so one unbounded list could load a lot of bodies.
+      // Deleting each batch means the next list starts over from the front.
+      while (true) {
+        const batch = await this.storage.list({ prefix, limit: INVALIDATION_BATCH });
+        if (batch.size === 0) break;
+        await this.storage.delete([...batch.keys()]);
+        if (batch.size < INVALIDATION_BATCH) break;
+      }
+    }
   }
 
   /**

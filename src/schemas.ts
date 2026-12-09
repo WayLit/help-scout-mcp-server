@@ -214,7 +214,7 @@ export const ListCustomersShape = {
 };
 
 export const SearchCustomersByEmailShape = {
-  email: z.string(),
+  email: z.string().trim().min(1),
   firstName: z.string().optional(),
   lastName: z.string().optional(),
   query: z.string().optional(),

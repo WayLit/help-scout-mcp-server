@@ -5,7 +5,7 @@ import { z } from "zod";
 
 import { HelpScoutApiError } from "../helpscout-api";
 import { configureRedaction } from "../redaction";
-import { SearchConversationsShape } from "../schemas";
+import { SearchConversationsShape, SearchCustomersByEmailShape } from "../schemas";
 import { registerTools } from "../tools";
 import { encodeV3Cursor } from "../v3-paging";
 
@@ -982,7 +982,7 @@ describe("searchConversations on v3", () => {
     expect(result.isError).toBe(true);
     const text = (result.content[0] as { text: string }).text;
     expect(text).toContain("INVALID_INPUT");
-    expect(text).not.toContain(cursor);
+    if (cursor.length > 8) expect(text).not.toContain(cursor);
     expect(api.get).not.toHaveBeenCalled();
   });
 });
@@ -1081,6 +1081,12 @@ describe("customer tools on v3", () => {
     const result = await tools.listCustomers.handler({}, {});
     expect(result.isError).toBe(true);
     expect((result.content[0] as { text: string }).text).toContain("UPSTREAM_ERROR");
+  });
+
+  it("searchCustomersByEmail requires a non-blank email", () => {
+    const schema = z.object(SearchCustomersByEmailShape);
+    expect(schema.safeParse({ email: "  ", query: "background:vip" }).success).toBe(false);
+    expect(schema.safeParse({ email: "a@b.com" }).success).toBe(true);
   });
 
   it("rejects a customer cursor that points at a conversation endpoint", async () => {

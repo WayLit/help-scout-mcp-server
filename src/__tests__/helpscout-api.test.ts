@@ -24,13 +24,16 @@ function fakeStorage() {
       }
       return store.delete(keys);
     }),
-    list: vi.fn(async ({ prefix }: { prefix: string }): Promise<Map<string, unknown>> => {
-      const matches = new Map<string, unknown>();
-      for (const [key, value] of store) {
-        if (key.startsWith(prefix)) matches.set(key, value);
-      }
-      return matches;
-    }),
+    list: vi.fn(
+      async ({ prefix, limit }: { prefix: string; limit?: number }): Promise<Map<string, unknown>> => {
+        const matches = new Map<string, unknown>();
+        for (const [key, value] of [...store].sort(([a], [b]) => a.localeCompare(b))) {
+          if (limit !== undefined && matches.size >= limit) break;
+          if (key.startsWith(prefix)) matches.set(key, value);
+        }
+        return matches;
+      },
+    ),
     raw: store,
   };
 }
@@ -386,5 +389,21 @@ describe("HelpScoutAPI.post", () => {
     expect(storage.raw.has(`cache:GET:${list}:{"status":"active"}`)).toBe(false);
     expect(storage.raw.has(`cache:GET:${nextPage}:`)).toBe(false);
     expect(storage.raw.has(`cache:GET:${other}:`)).toBe(true);
+  });
+
+  it("invalidates in bounded batches until every matching entry is gone", async () => {
+    const ud = fakeUserDO({ initialTokens: validTokens });
+    const storage = fakeStorage();
+    for (let i = 0; i < 300; i++) storage.raw.set(`cache:GET:/conversations:{"page":${i}}`, {});
+    storage.raw.set("cache:GET:/mailboxes:", {});
+    const api = new HelpScoutAPI(buildEnv(ud.namespace), storage as never, "user@example.com");
+
+    globalThis.fetch = vi.fn(async () => new Response(null, { status: 201 })) as typeof fetch;
+    await api.post("/conversations", { subject: "Hi" });
+
+    expect([...storage.raw.keys()]).toEqual(["cache:GET:/mailboxes:"]);
+    for (const [opts] of storage.list.mock.calls) {
+      expect((opts as { limit?: number }).limit).toBe(128);
+    }
   });
 });
