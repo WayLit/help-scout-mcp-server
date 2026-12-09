@@ -161,7 +161,7 @@ Combine results, dedupe by id, then triage with \`getConversationSummary\`.`);
 4. Summarize: total count, status breakdown, most recent.
 5. ${
         includeThreadsBool
-          ? "Use `getConversationSummary` per conversation, then `getThreads` for important ones."
+          ? "Use `getConversationSummary` on up to 10 of the most recent or important conversations, then `getThreads` for the ones that need it."
           : "Use `getConversationSummary` on the most recent for a quick overview."
       }`);
     },
