@@ -157,8 +157,8 @@ Combine results, dedupe by id, then triage with \`getConversationSummary\`.`);
   "fields": ["id", "number", "status", "subject", "createdAt"]
 }
 \`\`\`
-3. Help Scout returns no total count. While the response has a \`nextCursor\`, call \`searchConversations\` again with \`{ "cursor": "<nextCursor>", "limit": 100, "fields": ["id", "number", "status", "subject", "createdAt"] }\` and add up the pages.
-4. Summarize: total count, status breakdown, most recent.
+3. Help Scout returns no total count. While the response has a \`nextCursor\`, call \`searchConversations\` again with \`{ "cursor": "<nextCursor>", "limit": 100, "fields": ["id", "status"] }\` and add up the pages, up to 10 pages in all.
+4. Summarize: total count, status breakdown, most recent. If a \`nextCursor\` remains after 10 pages, say the count is partial (at least N).
 5. ${
         includeThreadsBool
           ? "Use `getConversationSummary` on up to 10 of the most recent or important conversations, then `getThreads` for the ones that need it."
