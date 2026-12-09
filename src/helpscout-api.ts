@@ -24,6 +24,9 @@ const HELPSCOUT_API_BASE = "https://api.helpscout.net/v2";
  */
 export const HELPSCOUT_API_V3_BASE = "https://api.helpscout.net/v3";
 
+/** Longer cache keys are hashed; Durable Object storage caps keys at 2 KiB. */
+const MAX_PLAIN_CACHE_KEY_BYTES = 1024;
+
 /**
  * One page of a v3 list or search response. v3 pages by cursor: the next page
  * is `_links.next.href`, absent on the last page. There is no total count and
@@ -173,25 +176,27 @@ export class HelpScoutAPI {
   }
 
   /**
-   * Stable cache key per endpoint+params: `cache:GET:<path>:<hash>`. Per-user
-   * is implicit (each user has their own DO).
+   * Stable cache key per endpoint+params. Per-user is implicit (each user has
+   * their own DO).
    *
-   * Everything variable — the params and any query string in an absolute URL
-   * (a v3 next-page href) — is hashed. A percent-encoded search query can
-   * otherwise push the key past Durable Object storage's 2 KiB key limit,
-   * and the failed cache write would fail the request. Keeping the path in
-   * clear is what lets `invalidateEndpointCache` drop every variant by prefix.
+   * A percent-encoded v3 search href can push a plain key past Durable Object
+   * storage's 2 KiB key limit, and the failed cache write would fail the
+   * request, so a long key's variable part (params and any query string) is
+   * hashed. Short keys keep their plain form: changing it would strand every
+   * existing entry, since expiry is only enforced when an exact key is read.
+   * The path stays in clear either way, which is what lets
+   * `invalidateEndpointCache` find every variant by prefix.
    */
   private async buildCacheKey(endpoint: string, params?: Record<string, unknown>): Promise<string> {
+    const paramStr = params ? JSON.stringify(params, Object.keys(params).sort()) : "";
+    const plain = `cache:GET:${endpoint}:${paramStr}`;
+    if (new TextEncoder().encode(plain).length <= MAX_PLAIN_CACHE_KEY_BYTES) return plain;
     const q = endpoint.indexOf("?");
     const path = q === -1 ? endpoint : endpoint.slice(0, q);
-    const query = q === -1 ? "" : endpoint.slice(q);
-    const paramStr = params ? JSON.stringify(params, Object.keys(params).sort()) : "";
-    const variable = query + paramStr;
-    if (!variable) return `cache:GET:${path}:`;
+    const variable = (q === -1 ? "" : endpoint.slice(q)) + paramStr;
     const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(variable));
     const hex = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
-    return `cache:GET:${path}:${hex}`;
+    return `cache:GET:${path}:#${hex}`;
   }
 
   /**
@@ -249,12 +254,20 @@ export class HelpScoutAPI {
     return result;
   }
 
-  /** Drop every cached GET keyed to this endpoint (any param combination). */
+  /**
+   * Drop every cached GET keyed to this endpoint (any param combination).
+   * v3 next pages are fetched by absolute href, with their params in the URL,
+   * so their plain keys are matched by the `endpoint?` prefix as well.
+   */
   private async invalidateEndpointCache(endpoint: string): Promise<void> {
-    const prefix = `cache:GET:${endpoint}:`;
-    const stale = await this.storage.list({ prefix });
-    if (stale.size === 0) return;
-    await this.storage.delete([...stale.keys()]);
+    const lists = await Promise.all(
+      [`cache:GET:${endpoint}:`, `cache:GET:${endpoint}?`].map((prefix) =>
+        this.storage.list({ prefix }),
+      ),
+    );
+    const keys = lists.flatMap((l) => [...l.keys()]);
+    if (keys.length === 0) return;
+    await this.storage.delete(keys);
   }
 
   /**

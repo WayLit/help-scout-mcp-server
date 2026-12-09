@@ -353,7 +353,7 @@ describe("HelpScoutAPI.post", () => {
 
     const [key] = [...storage.raw.keys()] as string[];
     expect(key.length).toBeLessThan(200);
-    expect(key.startsWith("cache:GET:https://api.helpscout.net/v3/conversations/search:")).toBe(
+    expect(key.startsWith("cache:GET:https://api.helpscout.net/v3/conversations/search:#")).toBe(
       true,
     );
     // A repeat read is served from that cache entry.
@@ -383,8 +383,8 @@ describe("HelpScoutAPI.post", () => {
     globalThis.fetch = vi.fn(async () => new Response(null, { status: 201 })) as typeof fetch;
     await api.post("/conversations", { subject: "Hi" }, { invalidate: [list] });
 
-    const keys = [...storage.raw.keys()] as string[];
-    expect(keys).toHaveLength(1);
-    expect(keys[0].startsWith("cache:GET:https://api.helpscout.net/v3/customers:")).toBe(true);
+    expect(storage.raw.has(`cache:GET:${list}:{"status":"active"}`)).toBe(false);
+    expect(storage.raw.has(`cache:GET:${nextPage}:`)).toBe(false);
+    expect(storage.raw.has(`cache:GET:${other}:`)).toBe(true);
   });
 });

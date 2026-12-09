@@ -93,7 +93,11 @@ export function toUtcTimestamp(value: string, field: string): string {
       `Invalid ${field}: ${value}. Expected an ISO 8601 date or timestamp, e.g. 2024-02-27 or 2024-02-27T12:00:00Z.`,
     );
   }
-  const wholeSeconds = Math.ceil(parsed.getTime() / 1000) * 1000;
+  // Read the fraction from the text: Date keeps only milliseconds, so
+  // ".0001" would otherwise look like a whole second.
+  const fraction = /\.(\d+)/.exec(value)?.[1] ?? "";
+  const seconds = Math.floor(parsed.getTime() / 1000) + (/[1-9]/.test(fraction) ? 1 : 0);
+  const wholeSeconds = seconds * 1000;
   return new Date(wholeSeconds).toISOString().replace(/\.\d{3}Z$/, "Z");
 }
 
