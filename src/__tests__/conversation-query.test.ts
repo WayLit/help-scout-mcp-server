@@ -42,8 +42,13 @@ describe("toUtcTimestamp", () => {
     expect(toUtcTimestamp("2024-02-27", "f")).toBe("2024-02-27T00:00:00Z");
   });
 
-  it("converts an offset to UTC and drops milliseconds", () => {
-    expect(toUtcTimestamp("2024-02-27T05:30:00.123+05:30", "f")).toBe("2024-02-27T00:00:00Z");
+  it("converts an offset to UTC", () => {
+    expect(toUtcTimestamp("2024-02-27T05:30:00+05:30", "f")).toBe("2024-02-27T00:00:00Z");
+  });
+
+  it("rounds a fractional second up, since Help Scout timestamps are whole seconds", () => {
+    expect(toUtcTimestamp("2024-02-27T12:00:00.500Z", "f")).toBe("2024-02-27T12:00:01Z");
+    expect(toUtcTimestamp("2024-02-27T12:00:00.000Z", "f")).toBe("2024-02-27T12:00:00Z");
   });
 
   it("reads a timestamp without a zone as UTC", () => {

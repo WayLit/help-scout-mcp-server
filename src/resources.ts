@@ -135,6 +135,7 @@ export function registerResources(server: McpServer, api: HelpScoutAPI): void {
       start,
       limit: parseBoundedInt(params.size, 50, 1, 50, "size"),
       embeddedKey: "conversations",
+      allowedPaths: CONVERSATION_CURSOR_PATHS,
       fetchPage: (href) => api.get<V3PageResponse<Conversation>>(href),
       maxPages: 2,
     });

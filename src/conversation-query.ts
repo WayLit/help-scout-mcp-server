@@ -74,7 +74,13 @@ export type ConversationRequestPlan = {
 /**
  * Normalize an ISO 8601 date or timestamp to the full UTC timestamp v3
  * requires (`2024-02-27T00:00:00Z`). A bare date is midnight UTC; an offset is
- * converted to UTC; milliseconds are dropped.
+ * converted to UTC.
+ *
+ * A fractional second is rounded *up*. Help Scout timestamps are whole
+ * seconds, and every bound built from this is an inclusive lower bound or an
+ * exclusive upper one, so rounding up keeps exactly the conversations the
+ * fractional cutoff would: before 12:00:00.5 means up to and including
+ * 12:00:00, which is `{... TO 12:00:01}`.
  */
 export function toUtcTimestamp(value: string, field: string): string {
   const iso = /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})?)?$/;
@@ -87,7 +93,8 @@ export function toUtcTimestamp(value: string, field: string): string {
       `Invalid ${field}: ${value}. Expected an ISO 8601 date or timestamp, e.g. 2024-02-27 or 2024-02-27T12:00:00Z.`,
     );
   }
-  return parsed.toISOString().replace(/\.\d{3}Z$/, "Z");
+  const wholeSeconds = Math.ceil(parsed.getTime() / 1000) * 1000;
+  return new Date(wholeSeconds).toISOString().replace(/\.\d{3}Z$/, "Z");
 }
 
 /**

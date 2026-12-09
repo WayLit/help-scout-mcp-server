@@ -91,6 +91,8 @@ export async function collectV3Pages<T>(opts: {
   limit: number;
   embeddedKey: string;
   fetchPage: (href: string) => Promise<V3PageResponse<T>>;
+  /** Paths a next link may point at; checked before it is followed or handed back. */
+  allowedPaths: readonly string[];
   maxPages?: number;
 }): Promise<{ items: T[]; next?: V3Position }> {
   const maxPages = opts.maxPages ?? 10;
@@ -107,6 +109,14 @@ export async function collectV3Pages<T>(opts: {
     if (!rawNext) return { items };
     // Resolved against the page it came from, in case it is ever relative.
     const nextHref = new URL(rawNext, href).toString();
+    // Followed with the caller's token attached, so held to the same rules
+    // as a cursor even though it came from Help Scout.
+    if (!isAllowedV3Href(nextHref, opts.allowedPaths)) {
+      throw new HelpScoutApiError(
+        "UPSTREAM_ERROR",
+        `Help Scout returned an unexpected next-page link: ${nextHref}`,
+      );
+    }
     if (items.length >= opts.limit || fetched >= maxPages) {
       return { items, next: { href: nextHref, skip: 0 } };
     }

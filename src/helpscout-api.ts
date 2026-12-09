@@ -172,10 +172,26 @@ export class HelpScoutAPI {
     });
   }
 
-  /** Stable cache key per endpoint+params. Per-user is implicit (each user has their own DO). */
-  private buildCacheKey(endpoint: string, params?: Record<string, unknown>): string {
+  /**
+   * Stable cache key per endpoint+params: `cache:GET:<path>:<hash>`. Per-user
+   * is implicit (each user has their own DO).
+   *
+   * Everything variable — the params and any query string in an absolute URL
+   * (a v3 next-page href) — is hashed. A percent-encoded search query can
+   * otherwise push the key past Durable Object storage's 2 KiB key limit,
+   * and the failed cache write would fail the request. Keeping the path in
+   * clear is what lets `invalidateEndpointCache` drop every variant by prefix.
+   */
+  private async buildCacheKey(endpoint: string, params?: Record<string, unknown>): Promise<string> {
+    const q = endpoint.indexOf("?");
+    const path = q === -1 ? endpoint : endpoint.slice(0, q);
+    const query = q === -1 ? "" : endpoint.slice(q);
     const paramStr = params ? JSON.stringify(params, Object.keys(params).sort()) : "";
-    return `cache:GET:${endpoint}:${paramStr}`;
+    const variable = query + paramStr;
+    if (!variable) return `cache:GET:${path}:`;
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(variable));
+    const hex = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+    return `cache:GET:${path}:${hex}`;
   }
 
   /**
@@ -187,7 +203,7 @@ export class HelpScoutAPI {
     params?: Record<string, unknown>,
     cacheOptions?: { ttl?: number },
   ): Promise<T> {
-    const cacheKey = this.buildCacheKey(endpoint, params);
+    const cacheKey = await this.buildCacheKey(endpoint, params);
     const cached = await this.getCached<T>(cacheKey);
     if (cached !== undefined) return cached;
 
@@ -233,21 +249,12 @@ export class HelpScoutAPI {
     return result;
   }
 
-  /**
-   * Drop every cached GET keyed to this endpoint (any param combination).
-   * v3 next pages are fetched by their absolute `_links.next.href`, which
-   * carries its params in the URL itself, so those keys are matched by the
-   * `endpoint?` prefix as well.
-   */
+  /** Drop every cached GET keyed to this endpoint (any param combination). */
   private async invalidateEndpointCache(endpoint: string): Promise<void> {
-    const lists = await Promise.all(
-      [`cache:GET:${endpoint}:`, `cache:GET:${endpoint}?`].map((prefix) =>
-        this.storage.list({ prefix }),
-      ),
-    );
-    const keys = lists.flatMap((l) => [...l.keys()]);
-    if (keys.length === 0) return;
-    await this.storage.delete(keys);
+    const prefix = `cache:GET:${endpoint}:`;
+    const stale = await this.storage.list({ prefix });
+    if (stale.size === 0) return;
+    await this.storage.delete([...stale.keys()]);
   }
 
   /**

@@ -221,6 +221,7 @@ export function registerTools(server: McpServer, api: HelpScoutAPI): void {
           start,
           limit: input.limit,
           embeddedKey: "conversations",
+          allowedPaths: CONVERSATION_CURSOR_PATHS,
           fetchPage: (href) => api.get<V3PageResponse<Conversation>>(href),
         });
         let conversations = items;
@@ -373,6 +374,7 @@ export function registerTools(server: McpServer, api: HelpScoutAPI): void {
             },
             limit: input.historyLimit + 1,
             embeddedKey: "conversations",
+            allowedPaths: CONVERSATION_CURSOR_PATHS,
             fetchPage: (href) => api.get<V3PageResponse<Conversation>>(href),
           });
           const prior = priorPage
@@ -786,6 +788,14 @@ export function registerTools(server: McpServer, api: HelpScoutAPI): void {
         rejectRetiredFilters(input, {
           mailbox: "Help Scout's v3 API can't filter customers by inbox.",
         });
+        // Zod would otherwise strip `page`, and a v2-style page loop would
+        // get page 1 back on every call.
+        if (input.page !== undefined && input.page !== 1) {
+          throw new HelpScoutApiError(
+            "INVALID_INPUT",
+            "`page` is no longer supported: pass the previous response's nextCursor as cursor.",
+          );
+        }
         const { url, params } = planCustomerRequest(input);
         const response = await api.get<V3PageResponse<Customer>>(url, params);
         const customers = response._embedded?.customers || [];

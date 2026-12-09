@@ -1020,6 +1020,14 @@ describe("customer tools on v3", () => {
     });
   });
 
+  it("listCustomers rejects a v2 page number above 1 instead of restarting", async () => {
+    const { api, tools } = setupServer();
+    const result = await tools.listCustomers.handler({ page: 2 }, {});
+    expect(result.isError).toBe(true);
+    expect((result.content[0] as { text: string }).text).toMatch(/nextCursor/);
+    expect(api.get).not.toHaveBeenCalled();
+  });
+
   it("listCustomers rejects the retired mailbox filter", async () => {
     const { api, tools } = setupServer();
     const result = await tools.listCustomers.handler({ mailbox: 1 }, {});

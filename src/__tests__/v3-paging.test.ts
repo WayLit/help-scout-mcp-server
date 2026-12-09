@@ -61,6 +61,7 @@ describe("collectV3Pages", () => {
       start: { href: P0, skip: 0 },
       limit: 4,
       embeddedKey: "conversations",
+      allowedPaths: PATHS,
       fetchPage,
     });
     expect(first.items.map((c) => c.id)).toEqual([1, 2, 3, 4]);
@@ -70,6 +71,7 @@ describe("collectV3Pages", () => {
       start: first.next!,
       limit: 4,
       embeddedKey: "conversations",
+      allowedPaths: PATHS,
       fetchPage,
     });
     expect(second.items.map((c) => c.id)).toEqual([5, 6]);
@@ -82,6 +84,7 @@ describe("collectV3Pages", () => {
       start: { href: P0, skip: 0 },
       limit: 2,
       embeddedKey: "conversations",
+      allowedPaths: PATHS,
       fetchPage,
     });
     expect(r.items.map((c) => c.id)).toEqual([1, 2]);
@@ -95,9 +98,24 @@ describe("collectV3Pages", () => {
       start: { href: P0, skip: 0 },
       limit: 5,
       embeddedKey: "conversations",
+      allowedPaths: PATHS,
       fetchPage,
     });
     expect(r.items.map((c) => c.id)).toEqual([1, 2]);
+  });
+
+  it("refuses to follow a next link off api.helpscout.net/v3", async () => {
+    const fetchPage = pages({ ids: [1], next: "https://evil.example/v3/conversations?p=1" });
+    await expect(
+      collectV3Pages({
+        start: { href: P0, skip: 0 },
+        limit: 5,
+        embeddedKey: "conversations",
+        allowedPaths: PATHS,
+        fetchPage,
+      }),
+    ).rejects.toThrow(/unexpected next-page link/);
+    expect(fetchPage).toHaveBeenCalledTimes(1);
   });
 
   it("stops after maxPages and returns where to continue", async () => {
@@ -106,6 +124,7 @@ describe("collectV3Pages", () => {
       start: { href: P0, skip: 0 },
       limit: 10,
       embeddedKey: "conversations",
+      allowedPaths: PATHS,
       fetchPage,
       maxPages: 1,
     });

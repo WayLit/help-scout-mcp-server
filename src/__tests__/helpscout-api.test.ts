@@ -334,6 +334,33 @@ describe("HelpScoutAPI.post", () => {
     expect(storage.raw.has("cache:GET:/conversations/1/threads:")).toBe(false);
   });
 
+  it("keeps cache keys short for long percent-encoded queries", async () => {
+    const ud = fakeUserDO({ initialTokens: validTokens });
+    globalThis.fetch = vi.fn(async () =>
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    ) as typeof fetch;
+
+    const storage = fakeStorage();
+    const api = new HelpScoutAPI(buildEnv(ud.namespace), storage as never, "user@example.com");
+    const href = `https://api.helpscout.net/v3/conversations/search?query=${encodeURIComponent(
+      `body:"${"あ".repeat(240)}"`,
+    )}`;
+    expect(href.length).toBeGreaterThan(2048);
+    await api.get(href);
+
+    const [key] = [...storage.raw.keys()] as string[];
+    expect(key.length).toBeLessThan(200);
+    expect(key.startsWith("cache:GET:https://api.helpscout.net/v3/conversations/search:")).toBe(
+      true,
+    );
+    // A repeat read is served from that cache entry.
+    await api.get(href);
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+  });
+
   it("invalidates v3 pages fetched by absolute href along with the base endpoint", async () => {
     const ud = fakeUserDO({ initialTokens: validTokens });
     globalThis.fetch = vi.fn(async () =>
@@ -356,8 +383,8 @@ describe("HelpScoutAPI.post", () => {
     globalThis.fetch = vi.fn(async () => new Response(null, { status: 201 })) as typeof fetch;
     await api.post("/conversations", { subject: "Hi" }, { invalidate: [list] });
 
-    expect(storage.raw.has(`cache:GET:${list}:{"status":"active"}`)).toBe(false);
-    expect(storage.raw.has(`cache:GET:${nextPage}:`)).toBe(false);
-    expect(storage.raw.has(`cache:GET:${other}:`)).toBe(true);
+    const keys = [...storage.raw.keys()] as string[];
+    expect(keys).toHaveLength(1);
+    expect(keys[0].startsWith("cache:GET:https://api.helpscout.net/v3/customers:")).toBe(true);
   });
 });

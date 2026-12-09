@@ -203,6 +203,7 @@ export const ListCustomersShape = {
   mailbox: z.number().optional().describe("No longer supported by Help Scout; returns an error."),
   modifiedSince: z.string().optional(),
   createdSince: z.string().optional(),
+  page: z.number().optional().describe("Replaced by cursor; a page above 1 returns an error."),
   cursor: z
     .string()
     .optional()
