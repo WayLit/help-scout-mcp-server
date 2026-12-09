@@ -186,12 +186,16 @@ async function fetchCustomerPage(
   }
   const rawNext = response._links?.next?.href;
   const nextHref = rawNext ? new URL(rawNext, href).toString() : undefined;
+  // Dropping a bad link would end pagination and pass a partial list off as complete.
+  if (nextHref && !isAllowedV3Href(nextHref, CUSTOMER_CURSOR_PATHS)) {
+    throw new HelpScoutApiError(
+      "UPSTREAM_ERROR",
+      "Help Scout returned a next-page link outside its v3 API; stopping rather than following it.",
+    );
+  }
   return {
     customers: response._embedded?.customers || [],
-    nextCursor:
-      nextHref && isAllowedV3Href(nextHref, CUSTOMER_CURSOR_PATHS)
-        ? encodeV3Cursor({ href: nextHref, skip: 0, scope })
-        : undefined,
+    nextCursor: nextHref ? encodeV3Cursor({ href: nextHref, skip: 0, scope }) : undefined,
   };
 }
 

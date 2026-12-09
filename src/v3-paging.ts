@@ -50,7 +50,11 @@ export function isAllowedV3Href(href: string, allowedPaths: readonly string[]): 
   );
 }
 
-/** Encode a resume position as an opaque, URL-safe cursor. */
+/**
+ * Encode a resume position as an opaque, URL-safe cursor. Opaque is not
+ * secret: the href carries search terms and emails, so errors never echo a
+ * cursor or an href back.
+ */
 export function encodeV3Cursor({ href, skip, scope }: V3Position): string {
   const packed = btoa(
     String.fromCodePoint(
@@ -69,7 +73,7 @@ export function parseV3Cursor(cursor: string, allowedPaths: readonly string[]): 
   const invalid = () =>
     new HelpScoutApiError(
       "INVALID_INPUT",
-      `Invalid cursor: "${cursor}". Pass a previous response's nextCursor back unchanged, or drop the cursor to start over. (Page numbers and cursors issued before the move to Help Scout's v3 API can't be resumed.)`,
+      `Invalid cursor. Pass a previous response's nextCursor back unchanged, or drop the cursor to start over. (Page numbers and cursors issued before the move to Help Scout's v3 API can't be resumed.)`,
     );
   if (!cursor.startsWith(V3_CURSOR_PREFIX)) throw invalid();
   let decoded: unknown;
@@ -125,7 +129,7 @@ export async function collectV3Pages<T>(opts: {
     if (!isAllowedV3Href(nextHref, opts.allowedPaths)) {
       throw new HelpScoutApiError(
         "UPSTREAM_ERROR",
-        `Help Scout returned an unexpected next-page link: ${nextHref}`,
+        "Help Scout returned a next-page link outside its v3 API; stopping rather than following it.",
       );
     }
     if (items.length >= opts.limit || fetched >= maxPages) {

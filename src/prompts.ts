@@ -153,10 +153,11 @@ Combine results, dedupe by id, then triage with \`getConversationSummary\`.`);
   "createdAfter": "<${hoursNum}-hours-ago-iso>",
   "limit": 100,
   "sort": "createdAt",
-  "order": "desc"
+  "order": "desc",
+  "fields": ["id", "number", "status", "subject", "createdAt"]
 }
 \`\`\`
-3. Help Scout returns no total count. While the response has a \`nextCursor\`, call \`searchConversations\` again with \`{ "cursor": "<nextCursor>", "limit": 100 }\` and add up the pages.
+3. Help Scout returns no total count. While the response has a \`nextCursor\`, call \`searchConversations\` again with \`{ "cursor": "<nextCursor>", "limit": 100, "fields": ["id", "number", "status", "subject", "createdAt"] }\` and add up the pages.
 4. Summarize: total count, status breakdown, most recent.
 5. ${
         includeThreadsBool

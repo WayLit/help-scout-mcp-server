@@ -976,11 +976,13 @@ describe("searchConversations on v3", () => {
       "a cursor pointing at another host (SSRF)",
       encodeV3Cursor({ href: "https://evil.example/v3/conversations", skip: 0 }),
     ],
-  ])("rejects %s as a cursor", async (_label, cursor) => {
+  ])("rejects %s as a cursor, without echoing it", async (_label, cursor) => {
     const { api, tools } = setupServer();
     const result = await tools.searchConversations.handler({ ...SEARCH_DEFAULTS, cursor }, {});
     expect(result.isError).toBe(true);
-    expect((result.content[0] as { text: string }).text).toContain("INVALID_INPUT");
+    const text = (result.content[0] as { text: string }).text;
+    expect(text).toContain("INVALID_INPUT");
+    expect(text).not.toContain(cursor);
     expect(api.get).not.toHaveBeenCalled();
   });
 });
@@ -1071,6 +1073,14 @@ describe("customer tools on v3", () => {
     // And a scoped cursor can't be resumed by the unscoped tool either.
     expect((await tools.listCustomers.handler({ cursor: own }, {})).isError).toBe(true);
     expect(api.get).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports a customer next link outside v3 as an error, not as the last page", async () => {
+    const { api, tools } = setupServer();
+    api.get.mockResolvedValue(customerPage("https://evil.example/v3/customers?cursor=x"));
+    const result = await tools.listCustomers.handler({}, {});
+    expect(result.isError).toBe(true);
+    expect((result.content[0] as { text: string }).text).toContain("UPSTREAM_ERROR");
   });
 
   it("rejects a customer cursor that points at a conversation endpoint", async () => {

@@ -119,7 +119,7 @@ describe("collectV3Pages", () => {
         allowedPaths: PATHS,
         fetchPage,
       }),
-    ).rejects.toThrow(/unexpected next-page link/);
+    ).rejects.toThrow(/next-page link outside its v3 API/);
     expect(fetchPage).toHaveBeenCalledTimes(1);
   });
 
