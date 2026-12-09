@@ -87,7 +87,12 @@ export function toUtcTimestamp(value: string, field: string): string {
   const parsed = iso.test(value)
     ? new Date(/T/.test(value) && !/(Z|[+-]\d{2}:\d{2})$/.test(value) ? `${value}Z` : value)
     : undefined;
-  if (!parsed || Number.isNaN(parsed.getTime())) {
+  // Date rolls an impossible day forward (Feb 29 2026 → Mar 1) rather than
+  // failing, so check the calendar date as written.
+  const [y, m, d] = value.slice(0, 10).split("-").map(Number);
+  const calendar = new Date(Date.UTC(y, m - 1, d));
+  const realDate = calendar.getUTCMonth() === m - 1 && calendar.getUTCDate() === d;
+  if (!parsed || Number.isNaN(parsed.getTime()) || !realDate) {
     throw new HelpScoutApiError(
       "INVALID_INPUT",
       `Invalid ${field}: ${value}. Expected an ISO 8601 date or timestamp, e.g. 2024-02-27 or 2024-02-27T12:00:00Z.`,

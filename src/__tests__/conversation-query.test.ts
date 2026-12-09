@@ -59,6 +59,8 @@ describe("toUtcTimestamp", () => {
   it("rejects anything that is not ISO 8601, as INVALID_INPUT", () => {
     expect(() => toUtcTimestamp("last tuesday", "createdAfter")).toThrow(/Invalid createdAfter/);
     expect(() => toUtcTimestamp("2024-13-45", "f")).toThrow(/Invalid f/);
+    expect(() => toUtcTimestamp("2026-02-29", "f")).toThrow(/Invalid f/);
+    expect(toUtcTimestamp("2024-02-29", "f")).toBe("2024-02-29T00:00:00Z");
   });
 });
 

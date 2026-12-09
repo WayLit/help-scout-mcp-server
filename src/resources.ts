@@ -24,7 +24,11 @@ import {
   type V3PageResponse,
   buildHelpScoutUrl,
 } from "./helpscout-api";
-import { CONVERSATION_CURSOR_PATHS, V3_CONVERSATIONS_URL } from "./conversation-query";
+import {
+  CONVERSATION_CURSOR_PATHS,
+  V3_CONVERSATIONS_URL,
+  toUtcTimestamp,
+} from "./conversation-query";
 import { collectV3Pages, encodeV3Cursor, parseV3Cursor } from "./v3-paging";
 import { redactConversationList, redactThreads } from "./redaction";
 
@@ -127,7 +131,8 @@ export function registerResources(server: McpServer, api: HelpScoutAPI): void {
             inboxId: params.inboxId ?? params.mailbox,
             status: params.status,
             tag: params.tag,
-            modifiedSince: params.modifiedSince,
+            modifiedSince:
+              params.modifiedSince && toUtcTimestamp(params.modifiedSince, "modifiedSince"),
           }),
           skip: 0,
         };
