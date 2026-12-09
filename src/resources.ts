@@ -128,7 +128,7 @@ export function registerResources(server: McpServer, api: HelpScoutAPI): void {
       ? parseV3Cursor(params.cursor, CONVERSATION_CURSOR_PATHS)
       : {
           href: buildHelpScoutUrl(V3_CONVERSATIONS_URL, {
-            inboxId: params.inboxId ?? params.mailbox,
+            inboxId: params.inboxId || params.mailbox,
             status: params.status,
             tag: params.tag,
             modifiedSince:

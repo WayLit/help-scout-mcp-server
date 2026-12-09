@@ -403,7 +403,20 @@ describe("HelpScoutAPI.post", () => {
 
     expect([...storage.raw.keys()]).toEqual(["cache:GET:/mailboxes:"]);
     for (const [opts] of storage.list.mock.calls) {
-      expect((opts as { limit?: number }).limit).toBe(128);
+      expect((opts as { limit?: number }).limit).toBe(32);
     }
+  });
+
+  it("still returns a successful POST when cache invalidation fails", async () => {
+    const ud = fakeUserDO({ initialTokens: validTokens });
+    const storage = fakeStorage();
+    storage.list.mockRejectedValue(new Error("storage unavailable"));
+    const api = new HelpScoutAPI(buildEnv(ud.namespace), storage as never, "user@example.com");
+
+    globalThis.fetch = vi.fn(
+      async () => new Response(null, { status: 201, headers: { "Resource-Id": "7" } }),
+    ) as typeof fetch;
+    const { headers } = await api.post("/conversations", { subject: "Hi" });
+    expect(headers.get("Resource-Id")).toBe("7");
   });
 });

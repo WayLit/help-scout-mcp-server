@@ -12,6 +12,7 @@
  */
 import type { DurableObjectStorage } from "@cloudflare/workers-types";
 
+import { logger } from "./logger";
 import type { Env } from "./types";
 
 const HELPSCOUT_API_BASE = "https://api.helpscout.net/v2";
@@ -24,8 +25,11 @@ const HELPSCOUT_API_BASE = "https://api.helpscout.net/v2";
  */
 export const HELPSCOUT_API_V3_BASE = "https://api.helpscout.net/v3";
 
-/** Cache entries listed per round trip when invalidating (DO delete takes ≤128 keys). */
-const INVALIDATION_BATCH = 128;
+/**
+ * Cache entries listed per round trip when invalidating. list() returns the
+ * cached bodies too, so batches stay small to bound memory.
+ */
+const INVALIDATION_BATCH = 32;
 
 /** Longer cache keys are hashed; Durable Object storage caps keys at 2 KiB. */
 const MAX_PLAIN_CACHE_KEY_BYTES = 1024;
@@ -252,8 +256,19 @@ export class HelpScoutAPI {
   ): Promise<{ data: T; headers: Headers }> {
     const url = this.buildUrl(endpoint);
     const result = await this.executeWithRetry<T>(url, { method: "POST", body });
-    const targets = opts?.invalidate ?? [endpoint];
-    await Promise.all(targets.map((e) => this.invalidateEndpointCache(e)));
+    // The write already happened upstream: a cache failure must not report it
+    // as failed, or the caller retries and creates a duplicate. One family at
+    // a time, so their batches never sit in memory together.
+    for (const target of opts?.invalidate ?? [endpoint]) {
+      try {
+        await this.invalidateEndpointCache(target);
+      } catch (err) {
+        logger.warn("Cache invalidation after POST failed", {
+          endpoint: target,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
     return result;
   }
 
