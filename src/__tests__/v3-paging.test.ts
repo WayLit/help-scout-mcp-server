@@ -14,6 +14,11 @@ describe("v3 cursor", () => {
     expect(parseV3Cursor(cursor, PATHS)).toEqual({ href: HREF, skip: 5 });
   });
 
+  it("round-trips a scope, including non-ASCII text", () => {
+    const cursor = encodeV3Cursor({ href: HREF, skip: 0, scope: "lookup:josé" });
+    expect(parseV3Cursor(cursor, PATHS)).toEqual({ href: HREF, skip: 0, scope: "lookup:josé" });
+  });
+
   it.each([
     ["a page number", "2"],
     ["a v2 page URL", "https://api.helpscout.net/v2/conversations?page=2"],

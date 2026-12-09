@@ -1035,30 +1035,41 @@ describe("customer tools on v3", () => {
     expect(api.get).toHaveBeenLastCalledWith(next);
   });
 
-  it("searchCustomersByEmail rejects a cursor from a lookup for another email", async () => {
+  it("searchCustomersByEmail only resumes cursors it issued for the same lookup", async () => {
     const { api, tools } = setupServer();
-    const own = encodeV3Cursor({
-      href: "https://api.helpscout.net/v3/customers?email=ADA%40example.com&cursor=c2",
-      skip: 0,
-    });
-    const other = encodeV3Cursor({
-      href: "https://api.helpscout.net/v3/customers?email=bob%40example.com&cursor=c2",
-      skip: 0,
-    });
-    api.get.mockResolvedValue(customerPage());
+    const next = "https://api.helpscout.net/v3/customers?email=ada%40example.com&cursor=c2";
+    api.get.mockResolvedValue(customerPage(next));
+
+    const own = (
+      parseResult(
+        await tools.searchCustomersByEmail.handler({ email: "ada@example.com" }, {}),
+      ) as { nextCursor: string }
+    ).nextCursor;
+    const fromList = (
+      parseResult(
+        await tools.listCustomers.handler({ query: 'email:"ada@example.com" OR email:"b@x.com"' }, {}),
+      ) as { nextCursor: string }
+    ).nextCursor;
+    api.get.mockClear();
 
     const ok = await tools.searchCustomersByEmail.handler(
-      { email: "ada@example.com", cursor: own },
+      { email: "ADA@example.com", cursor: own },
       {},
     );
     expect(ok.isError).toBeFalsy();
 
-    const bad = await tools.searchCustomersByEmail.handler(
-      { email: "ada@example.com", cursor: other },
-      {},
-    );
-    expect(bad.isError).toBe(true);
-    expect((bad.content[0] as { text: string }).text).toMatch(/different lookup/);
+    for (const [email, cursor] of [
+      ["bob@example.com", own],
+      ["ada@example.com", fromList],
+    ]) {
+      const bad = await tools.searchCustomersByEmail.handler({ email, cursor }, {});
+      expect(bad.isError).toBe(true);
+      const text = (bad.content[0] as { text: string }).text;
+      expect(text).toMatch(/different lookup/);
+      expect(text).not.toContain("@");
+    }
+    // And a scoped cursor can't be resumed by the unscoped tool either.
+    expect((await tools.listCustomers.handler({ cursor: own }, {})).isError).toBe(true);
     expect(api.get).toHaveBeenCalledTimes(1);
   });
 

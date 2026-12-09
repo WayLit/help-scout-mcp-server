@@ -37,7 +37,6 @@ import {
   CONVERSATION_CURSOR_PATHS,
   CUSTOMER_CURSOR_PATHS,
   V3_CONVERSATIONS_SEARCH_URL,
-  escapeQueryTerm,
   V3_CONVERSATIONS_URL,
   planConversationRequest,
   planCustomerRequest,
@@ -164,11 +163,21 @@ function formatInboxScope(inboxId?: string): string {
 async function fetchCustomerPage(
   api: HelpScoutAPI,
   input: Parameters<typeof planCustomerRequest>[0] & { cursor?: string },
+  scope?: string,
 ): Promise<{ customers: Customer[]; nextCursor?: string }> {
   let response: V3PageResponse<Customer>;
   let href: string;
   if (input.cursor) {
-    href = parseV3Cursor(input.cursor, CUSTOMER_CURSOR_PATHS).href;
+    const position = parseV3Cursor(input.cursor, CUSTOMER_CURSOR_PATHS);
+    // A scoped tool only resumes its own lookups: another lookup's page would
+    // be reported under this one's label. No input echoed: it may be an email.
+    if (position.scope !== scope) {
+      throw new HelpScoutApiError(
+        "INVALID_INPUT",
+        "This cursor is from a different lookup. Drop the cursor to start this search over.",
+      );
+    }
+    href = position.href;
     response = await api.get<V3PageResponse<Customer>>(href);
   } else {
     const { url, params } = planCustomerRequest(input);
@@ -181,23 +190,9 @@ async function fetchCustomerPage(
     customers: response._embedded?.customers || [],
     nextCursor:
       nextHref && isAllowedV3Href(nextHref, CUSTOMER_CURSOR_PATHS)
-        ? encodeV3Cursor({ href: nextHref, skip: 0 })
+        ? encodeV3Cursor({ href: nextHref, skip: 0, scope })
         : undefined,
   };
-}
-
-/**
- * Whether a customer page URL is filtered to this email: List Customers'
- * `email` parameter, or the `email:"..."` clause `planCustomerRequest` writes
- * into a Search Customers query. Emails compare case-insensitively, as v3
- * matches them.
- */
-function cursorIsForEmail(href: string, email: string): boolean {
-  const url = new URL(href);
-  const wanted = email.toLowerCase();
-  if (url.searchParams.get("email")?.toLowerCase() === wanted) return true;
-  const query = url.searchParams.get("query")?.toLowerCase() ?? "";
-  return query.includes(`email:"${escapeQueryTerm(wanted)}"`);
 }
 
 /**
@@ -880,18 +875,11 @@ export function registerTools(server: McpServer, api: HelpScoutAPI): void {
     SearchCustomersByEmailShape,
     async (input): Promise<CallToolResult> => {
       try {
-        // A cursor's page belongs to the lookup that issued it; resumed under
-        // another email, its customers would be reported as matching that one.
-        if (input.cursor) {
-          const { href } = parseV3Cursor(input.cursor, CUSTOMER_CURSOR_PATHS);
-          if (!cursorIsForEmail(href, input.email)) {
-            throw new HelpScoutApiError(
-              "INVALID_INPUT",
-              `This cursor is from a different lookup, not the search for ${input.email}. Drop the cursor to start this search over.`,
-            );
-          }
-        }
-        const { customers, nextCursor } = await fetchCustomerPage(api, input);
+        // Scoped to this email: a cursor from another email's search, or from
+        // listCustomers, would otherwise come back labeled with this email.
+        // The other filters ride in the cursor's URL, so they need no binding.
+        const scope = `searchCustomersByEmail:${input.email.toLowerCase()}`;
+        const { customers, nextCursor } = await fetchCustomerPage(api, input, scope);
 
         return textResult({
           results: await redactCustomerList(customers),

@@ -14,6 +14,11 @@ import { HelpScoutApiError, type V3PageResponse } from "./helpscout-api";
 export interface V3Position {
   href: string;
   skip: number;
+  /**
+   * Optional tag for the lookup that issued the cursor, for a tool that must
+   * not resume a page from another lookup under its own label.
+   */
+  scope?: string;
 }
 
 /** Marks a cursor minted by this module; anything else is from before v3 or forged. */
@@ -46,8 +51,12 @@ export function isAllowedV3Href(href: string, allowedPaths: readonly string[]): 
 }
 
 /** Encode a resume position as an opaque, URL-safe cursor. */
-export function encodeV3Cursor({ href, skip }: V3Position): string {
-  const packed = btoa(JSON.stringify({ h: href, s: skip }));
+export function encodeV3Cursor({ href, skip, scope }: V3Position): string {
+  const packed = btoa(
+    String.fromCodePoint(
+      ...new TextEncoder().encode(JSON.stringify({ h: href, s: skip, c: scope })),
+    ),
+  );
   return V3_CURSOR_PREFIX + packed.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
@@ -66,15 +75,17 @@ export function parseV3Cursor(cursor: string, allowedPaths: readonly string[]): 
   let decoded: unknown;
   try {
     const packed = cursor.slice(V3_CURSOR_PREFIX.length).replace(/-/g, "+").replace(/_/g, "/");
-    decoded = JSON.parse(atob(packed));
+    const bytes = Uint8Array.from(atob(packed), (ch) => ch.codePointAt(0) ?? 0);
+    decoded = JSON.parse(new TextDecoder().decode(bytes));
   } catch {
     throw invalid();
   }
   if (typeof decoded !== "object" || decoded === null) throw invalid();
-  const { h, s } = decoded as { h?: unknown; s?: unknown };
+  const { h, s, c } = decoded as { h?: unknown; s?: unknown; c?: unknown };
   if (typeof h !== "string" || !isAllowedV3Href(h, allowedPaths)) throw invalid();
   if (!Number.isInteger(s) || (s as number) < 0 || (s as number) > MAX_SKIP) throw invalid();
-  return { href: h, skip: s as number };
+  if (c !== undefined && typeof c !== "string") throw invalid();
+  return { href: h, skip: s as number, ...(c !== undefined ? { scope: c } : {}) };
 }
 
 /**
