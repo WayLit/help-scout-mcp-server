@@ -5,11 +5,11 @@ minimumReleaseAgeExclude:
   - undici@7.29.0
   - fast-uri@3.1.5
 overrides:
-  '@hono/node-server@<2.0.6': '>=2.1.11'
+  '@hono/node-server@<2.0.6': '>=2.1.13'
   tmp@<=0.2.3: '>=0.2.7'
-  hono@<4.12.12: '>=4.13.24'
+  hono@<4.12.12: '>=4.13.27'
   undici@>=7.0.0 <7.29.0: ^7.30.5
-  '@modelcontextprotocol/client@>=2.0.0 <2.2.0': ^2.5.0
+  '@modelcontextprotocol/client@>=2.0.0 <2.2.0': ^2.6.0
   sharp@<0.35.5: ^0.35.6
 allowBuilds:
   core-js-pure: false
