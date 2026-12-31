@@ -11,6 +11,8 @@ overrides:
   undici@>=7.0.0 <7.29.0: ^7.30.5
   '@modelcontextprotocol/client@>=2.0.0 <2.2.0': ^2.6.0
   sharp@<0.35.5: ^0.35.6
+  ws@>=8.0.0 <8.23.4: ^8.23.4
+  glob@>=14.0.0 <15.0.14: ^15.0.14
 allowBuilds:
   core-js-pure: false
   esbuild: false
